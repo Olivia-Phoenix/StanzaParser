@@ -198,6 +198,12 @@ static void on_start(void *ud, const XML_Char *name, const XML_Char **atts) {
     p->stack[p->depth] = n;
 }
 
+static int is_stanza(const sp_node *n) {
+    return (strcmp(n->ns, "jabber:client") == 0 || strcmp(n->ns, "jabber:server") == 0) &&
+           (strcmp(n->local, "message") == 0 || strcmp(n->local, "presence") == 0 ||
+            strcmp(n->local, "iq") == 0);
+}
+
 static void on_end(void *ud, const XML_Char *name) {
     (void)name;
     sp_parser *p = ud;
@@ -216,7 +222,8 @@ static void on_end(void *ud, const XML_Char *name) {
         return;
     }
     int depth = p->depth--;
-    if (depth == 2) emit(p, SP_EV_STANZA, &n->node);
+    if (depth == 2)
+        emit(p, is_stanza(&n->node) ? SP_EV_STANZA : SP_EV_OTHER_TOP, &n->node);
 }
 
 static void on_text(void *ud, const XML_Char *s, int len) {

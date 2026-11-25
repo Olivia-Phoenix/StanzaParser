@@ -153,11 +153,61 @@ static void test_crlf_split_chunk(void) {
     sp_parser_destroy(p);
 }
 
+static void test_top_level_kinds(void) {
+    sp_parser *p = sp_parser_create(record, NULL);
+    assert(p);
+    reset_rec();
+    feed_str(p, HDR
+             "<stream:features><starttls xmlns='urn:ietf:params:xml:ns:xmpp-tls'/></stream:features>"
+             "<starttls xmlns='urn:ietf:params:xml:ns:xmpp-tls'/>"
+             "<auth xmlns='urn:ietf:params:xml:ns:xmpp-sasl' mechanism='PLAIN'>AGp1bGlldABwYXNz</auth>"
+             "<r xmlns='urn:xmpp:sm:3'/>"
+             "</stream:stream>");
+    const sp_event_kind want[] = { SP_EV_STREAM_OPEN, SP_EV_OTHER_TOP, SP_EV_OTHER_TOP,
+                                   SP_EV_OTHER_TOP, SP_EV_OTHER_TOP, SP_EV_STREAM_CLOSE };
+    expect_kinds(want, sizeof want / sizeof want[0]);
+
+    assert(strcmp(rec[0].local, "stream") == 0);
+    assert(strcmp(rec[0].ns, "http://etherx.jabber.org/streams") == 0);
+    assert(strcmp(rec[1].local, "features") == 0);
+    assert(strcmp(rec[1].ns, "http://etherx.jabber.org/streams") == 0);
+    assert(strcmp(rec[2].local, "starttls") == 0);
+    assert(strcmp(rec[2].ns, "urn:ietf:params:xml:ns:xmpp-tls") == 0);
+    assert(strcmp(rec[3].local, "auth") == 0);
+    assert(strcmp(rec[3].ns, "urn:ietf:params:xml:ns:xmpp-sasl") == 0);
+    assert(strcmp(rec[4].local, "r") == 0);
+    assert(strcmp(rec[4].ns, "urn:xmpp:sm:3") == 0);
+    sp_parser_destroy(p);
+}
+
+static void test_namespace_override_classification(void) {
+    sp_parser *p = sp_parser_create(record, NULL);
+    assert(p);
+    reset_rec();
+    feed_str(p, HDR
+             "<message xmlns='urn:example:not-xmpp'><body>x</body></message>"
+             "<x xmlns='urn:example:ext'><message xmlns='jabber:client'/></x>"
+             "</stream:stream>");
+    const sp_event_kind want[] = { SP_EV_STREAM_OPEN, SP_EV_OTHER_TOP,
+                                   SP_EV_OTHER_TOP, SP_EV_STREAM_CLOSE };
+    expect_kinds(want, sizeof want / sizeof want[0]);
+
+    assert(strcmp(rec[1].local, "message") == 0);
+    assert(strcmp(rec[1].ns, "urn:example:not-xmpp") == 0);
+    assert(strcmp(rec[2].local, "x") == 0);
+    assert(strcmp(rec[2].ns, "urn:example:ext") == 0);
+    assert(rec[2].child_count == 1);
+    assert(strcmp(rec[2].child_local[0], "message") == 0);
+    sp_parser_destroy(p);
+}
+
 int main(void) {
     test_stream_open_event();
     test_stanza_event_and_tree();
     test_chunk_boundaries();
     test_crlf_split_chunk();
+    test_top_level_kinds();
+    test_namespace_override_classification();
     printf("all tests passed\n");
     return 0;
 }
