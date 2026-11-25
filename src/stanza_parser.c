@@ -29,6 +29,7 @@ struct sp_parser {
     void *userdata;
     int depth;
     int fatal;
+    sp_error error;
     sp_arena_block *arena;
     sp_build *stack[SP_MAX_DEPTH + 1];
     unsigned char feed_buf[SP_FEED_BUF];
@@ -171,6 +172,82 @@ static void emit(sp_parser *p, sp_event_kind kind, const sp_node *root) {
     arena_reset(p);
 }
 
+static void emit_error(sp_parser *p) {
+    sp_event ev = { SP_EV_ERROR, NULL, p->error };
+    if (p->cb) p->cb(p->userdata, &ev);
+    arena_reset(p);
+}
+
+static void reject_restricted(void *ud) {
+    sp_parser *p = ud;
+    if (p->fatal || p->error != SP_ERR_NONE) return;
+    p->error = SP_ERR_RESTRICTED_XML;
+    XML_StopParser(p->xp, XML_FALSE);
+}
+
+static void on_comment(void *ud, const XML_Char *s) {
+    (void)s;
+    reject_restricted(ud);
+}
+
+static void on_pi(void *ud, const XML_Char *target, const XML_Char *data) {
+    (void)target;
+    (void)data;
+    reject_restricted(ud);
+}
+
+static void on_doctype(void *ud, const XML_Char *name, const XML_Char *sysid,
+                       const XML_Char *pubid, int has_internal_subset) {
+    (void)name;
+    (void)sysid;
+    (void)pubid;
+    (void)has_internal_subset;
+    reject_restricted(ud);
+}
+
+static void on_entity_decl(void *ud, const XML_Char *name, int is_parameter_entity,
+                           const XML_Char *value, int value_length, const XML_Char *base,
+                           const XML_Char *system_id, const XML_Char *public_id,
+                           const XML_Char *notation_name) {
+    (void)name;
+    (void)is_parameter_entity;
+    (void)value;
+    (void)value_length;
+    (void)base;
+    (void)system_id;
+    (void)public_id;
+    (void)notation_name;
+    reject_restricted(ud);
+}
+
+static void on_unparsed_entity_decl(void *ud, const XML_Char *name, const XML_Char *base,
+                                    const XML_Char *system_id, const XML_Char *public_id,
+                                    const XML_Char *notation_name) {
+    (void)name;
+    (void)base;
+    (void)system_id;
+    (void)public_id;
+    (void)notation_name;
+    reject_restricted(ud);
+}
+
+static int on_external_entity_ref(XML_Parser xp, const XML_Char *context,
+                                  const XML_Char *base, const XML_Char *system_id,
+                                  const XML_Char *public_id) {
+    (void)context;
+    (void)base;
+    (void)system_id;
+    (void)public_id;
+    reject_restricted(XML_GetUserData(xp));
+    return 0;
+}
+
+static void on_skipped_entity(void *ud, const XML_Char *name, int is_parameter_entity) {
+    (void)name;
+    (void)is_parameter_entity;
+    reject_restricted(ud);
+}
+
 static void on_start(void *ud, const XML_Char *name, const XML_Char **atts) {
     sp_parser *p = ud;
     if (p->fatal) return;
@@ -249,29 +326,71 @@ sp_parser *sp_parser_create(sp_event_fn cb, void *userdata) {
     XML_SetReturnNSTriplet(p->xp, 0);
     XML_SetElementHandler(p->xp, on_start, on_end);
     XML_SetCharacterDataHandler(p->xp, on_text);
+    XML_SetParamEntityParsing(p->xp, XML_PARAM_ENTITY_PARSING_NEVER);
+    XML_SetCommentHandler(p->xp, on_comment);
+    XML_SetProcessingInstructionHandler(p->xp, on_pi);
+    XML_SetStartDoctypeDeclHandler(p->xp, on_doctype);
+    XML_SetEntityDeclHandler(p->xp, on_entity_decl);
+    XML_SetUnparsedEntityDeclHandler(p->xp, on_unparsed_entity_decl);
+    XML_SetExternalEntityRefHandler(p->xp, on_external_entity_ref);
+    XML_SetSkippedEntityHandler(p->xp, on_skipped_entity);
     return p;
 }
 
 void sp_parser_destroy(sp_parser *p) {
     if (!p) return;
-    XML_ParserFree(p->xp);
+    if (p->xp) XML_ParserFree(p->xp);
     arena_free(p);
     free(p);
 }
 
+/* Expat rejects a DTD declaration after the root element before invoking the
+   declaration handlers, so recognize those two markers on the failing chunk. */
+static int restricted_decl(const char *s, size_t len) {
+    while (len && (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n')) {
+        s++;
+        len--;
+    }
+    return (len >= 9 && memcmp(s, "<!DOCTYPE", 9) == 0) ||
+           (len >= 8 && memcmp(s, "<!ENTITY", 8) == 0);
+}
+
+static void check_parse(sp_parser *p, enum XML_Status status,
+                        const char *chunk, size_t len) {
+    if (status == XML_STATUS_ERROR && p->error == SP_ERR_NONE) {
+        enum XML_Error code = XML_GetErrorCode(p->xp);
+        if (code == XML_ERROR_UNDEFINED_ENTITY ||
+            ((code == XML_ERROR_SYNTAX || code == XML_ERROR_INVALID_TOKEN) &&
+             restricted_decl(chunk, len)))
+            p->error = SP_ERR_RESTRICTED_XML;
+    }
+    if (p->error == SP_ERR_NONE) return;
+    emit_error(p);
+    XML_ParserFree(p->xp);
+    p->xp = NULL;
+    p->fatal = 1;
+}
+
 /* Expat may defer input from a non-final parse until the next call; flushing
-   at tag ends keeps byte-at-a-time feeds equivalent to whole-chunk feeds. */
+   at tag ends keeps byte-at-a-time feeds equivalent to whole-chunk feeds.
+   Entity references end at ';' and are flushed there for the same reason. */
 static void flush_feed(sp_parser *p) {
     if (!p->feed_len) return;
-    XML_Parse(p->xp, (const char *)p->feed_buf, (int)p->feed_len, 0);
+    if (p->fatal) {
+        p->feed_len = 0;
+        return;
+    }
+    check_parse(p, XML_Parse(p->xp, (const char *)p->feed_buf, (int)p->feed_len, 0),
+                (const char *)p->feed_buf, p->feed_len);
     p->feed_len = 0;
 }
 
 sp_feed_result sp_parser_feed(sp_parser *p, const unsigned char *data, size_t len) {
     if (!p || p->fatal) return SP_FEED_FATAL;
     for (size_t i = 0; i < len; i++) {
+        if (p->fatal) break;
         p->feed_buf[p->feed_len++] = data[i];
-        if (data[i] == '>' || p->feed_len == sizeof p->feed_buf) flush_feed(p);
+        if (data[i] == '>' || data[i] == ';' || p->feed_len == sizeof p->feed_buf) flush_feed(p);
     }
     return p->fatal ? SP_FEED_FATAL : SP_FEED_OK;
 }

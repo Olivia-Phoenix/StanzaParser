@@ -180,6 +180,45 @@ static void test_top_level_kinds(void) {
     sp_parser_destroy(p);
 }
 
+typedef struct {
+    sp_event_kind kind[8];
+    sp_error error[8];
+    size_t n;
+} err_rec;
+
+static int record_error(void *ud, const sp_event *e) {
+    err_rec *r = ud;
+    if (e->kind != SP_EV_ERROR) return 0;
+    if (r->n < sizeof r->kind / sizeof r->kind[0]) {
+        r->kind[r->n] = e->kind;
+        r->error[r->n] = e->error;
+        r->n++;
+    }
+    return 0;
+}
+
+static void expect_restricted_xml(const char *bad) {
+    err_rec r = { 0 };
+    sp_parser *p = sp_parser_create(record_error, &r);
+    assert(p);
+    char input[512];
+    int n = snprintf(input, sizeof input, "%s%s", HDR, bad);
+    assert(n > 0 && (size_t)n < sizeof input);
+    assert(sp_parser_feed(p, (const unsigned char *)input, (size_t)n) == SP_FEED_FATAL);
+    assert(r.n == 1);
+    assert(r.kind[0] == SP_EV_ERROR);
+    assert(r.error[0] == SP_ERR_RESTRICTED_XML);
+    assert(sp_parser_feed(p, (const unsigned char *)"x", 1) == SP_FEED_FATAL);
+    assert(r.n == 1);
+    sp_parser_destroy(p);
+}
+
+static void test_comment_rejected(void) { expect_restricted_xml("<!--x-->"); }
+static void test_pi_rejected(void) { expect_restricted_xml("<?foo bar?>"); }
+static void test_doctype_rejected(void) { expect_restricted_xml("<!DOCTYPE stream:stream>"); }
+static void test_entity_decl_rejected(void) { expect_restricted_xml("<!ENTITY x \"y\">"); }
+static void test_entity_ref_rejected(void) { expect_restricted_xml("&x;"); }
+
 static void test_namespace_override_classification(void) {
     sp_parser *p = sp_parser_create(record, NULL);
     assert(p);
@@ -208,6 +247,11 @@ int main(void) {
     test_crlf_split_chunk();
     test_top_level_kinds();
     test_namespace_override_classification();
+    test_comment_rejected();
+    test_pi_rejected();
+    test_doctype_rejected();
+    test_entity_decl_rejected();
+    test_entity_ref_rejected();
     printf("all tests passed\n");
     return 0;
 }
