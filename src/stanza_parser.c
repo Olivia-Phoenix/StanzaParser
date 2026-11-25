@@ -3,6 +3,7 @@
 #include <expat.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #define SP_NS_SEP '\xFF'
 #define SP_MAX_DEPTH 64
@@ -29,6 +30,7 @@ struct sp_parser {
     void *userdata;
     int depth;
     int fatal;
+    int xml_decl_seen;
     sp_error error;
     sp_arena_block *arena;
     sp_build *stack[SP_MAX_DEPTH + 1];
@@ -185,6 +187,18 @@ static void reject_restricted(void *ud) {
     XML_StopParser(p->xp, XML_FALSE);
 }
 
+static void on_xml_decl(void *ud, const XML_Char *version,
+                        const XML_Char *encoding, int standalone) {
+    (void)version;
+    (void)standalone;
+    sp_parser *p = ud;
+    p->xml_decl_seen = 1;
+    if (encoding && strcasecmp(encoding, "UTF-8") != 0) {
+        p->error = SP_ERR_UNSUPPORTED_ENCODING;
+        XML_StopParser(p->xp, XML_FALSE);
+    }
+}
+
 static void on_comment(void *ud, const XML_Char *s) {
     (void)s;
     reject_restricted(ud);
@@ -334,6 +348,7 @@ sp_parser *sp_parser_create(sp_event_fn cb, void *userdata) {
     XML_SetUnparsedEntityDeclHandler(p->xp, on_unparsed_entity_decl);
     XML_SetExternalEntityRefHandler(p->xp, on_external_entity_ref);
     XML_SetSkippedEntityHandler(p->xp, on_skipped_entity);
+    XML_SetXmlDeclHandler(p->xp, on_xml_decl);
     return p;
 }
 
@@ -365,6 +380,8 @@ static void check_parse(sp_parser *p, enum XML_Status status,
             ((code == XML_ERROR_SYNTAX || code == XML_ERROR_INVALID_TOKEN) &&
              restricted_decl(chunk, len)))
             p->error = SP_ERR_RESTRICTED_XML;
+        else
+            p->error = SP_ERR_NOT_WELL_FORMED;
     }
     if (p->error == SP_ERR_NONE) return;
     emit_error(p);
@@ -379,6 +396,13 @@ static void check_parse(sp_parser *p, enum XML_Status status,
 static void flush_feed(sp_parser *p) {
     if (!p->feed_len) return;
     if (p->fatal) {
+        p->feed_len = 0;
+        return;
+    }
+    /* shortcut: repeated declarations are dropped without checking their encoding, upgrade when stream-restart handling consumes them before expat. */
+    if (p->xml_decl_seen && p->feed_len > 5 && memcmp(p->feed_buf, "<?xml", 5) == 0 &&
+        (p->feed_buf[5] == '?' || p->feed_buf[5] == ' ' || p->feed_buf[5] == '\t' ||
+         p->feed_buf[5] == '\r' || p->feed_buf[5] == '\n')) {
         p->feed_len = 0;
         return;
     }

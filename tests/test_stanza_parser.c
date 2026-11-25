@@ -221,6 +221,48 @@ static void test_entity_ref_rejected(void) { expect_restricted_xml("&x;"); }
 static void test_buried_doctype_rejected(void) { expect_restricted_xml("abc<!DOCTYPE stream:stream>"); }
 static void test_buried_entity_decl_rejected(void) { expect_restricted_xml("abc<!ENTITY x \"y\">"); }
 
+static void expect_error(const char *input, sp_error want) {
+    err_rec r = { 0 };
+    sp_parser *p = sp_parser_create(record_error, &r);
+    assert(p);
+    assert(sp_parser_feed(p, (const unsigned char *)input, strlen(input)) == SP_FEED_FATAL);
+    assert(r.n == 1);
+    assert(r.kind[0] == SP_EV_ERROR);
+    assert(r.error[0] == want);
+    assert(sp_parser_feed(p, (const unsigned char *)"x", 1) == SP_FEED_FATAL);
+    assert(r.n == 1);
+    sp_parser_destroy(p);
+}
+
+static void test_non_utf8_decl(void) {
+    expect_error("<?xml version='1.0' encoding='ISO-8859-1'?>" HDR,
+                 SP_ERR_UNSUPPORTED_ENCODING);
+}
+
+static void test_malformed_xml(void) {
+    expect_error(HDR "<message><body></message>", SP_ERR_NOT_WELL_FORMED);
+}
+
+static void test_inter_stanza_whitespace(void) {
+    sp_parser *p = sp_parser_create(record, NULL);
+    assert(p);
+    reset_rec();
+    feed_str(p, HDR "  \n\t " STANZA_XML "</stream:stream>");
+    const sp_event_kind want[] = { SP_EV_STREAM_OPEN, SP_EV_STANZA, SP_EV_STREAM_CLOSE };
+    expect_kinds(want, sizeof want / sizeof want[0]);
+    sp_parser_destroy(p);
+}
+
+static void test_standalone_no_is_tolerated(void) {
+    sp_parser *p = sp_parser_create(record, NULL);
+    assert(p);
+    reset_rec();
+    feed_str(p, "<?xml version='1.0' standalone='no'?>" HDR);
+    assert(rec_n == 1);
+    assert(rec[0].kind == SP_EV_STREAM_OPEN);
+    sp_parser_destroy(p);
+}
+
 static void test_namespace_override_classification(void) {
     sp_parser *p = sp_parser_create(record, NULL);
     assert(p);
@@ -256,6 +298,10 @@ int main(void) {
     test_entity_ref_rejected();
     test_buried_doctype_rejected();
     test_buried_entity_decl_rejected();
+    test_non_utf8_decl();
+    test_malformed_xml();
+    test_inter_stanza_whitespace();
+    test_standalone_no_is_tolerated();
     printf("all tests passed\n");
     return 0;
 }
