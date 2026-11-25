@@ -3,7 +3,6 @@
 #include <expat.h>
 #include <stdlib.h>
 #include <string.h>
-#include <strings.h>
 
 #define SP_NS_SEP '\xFF'
 #define SP_MAX_DEPTH 64
@@ -30,7 +29,6 @@ struct sp_parser {
     void *userdata;
     int depth;
     int fatal;
-    int xml_decl_seen;
     sp_error error;
     sp_arena_block *arena;
     sp_build *stack[SP_MAX_DEPTH + 1];
@@ -187,13 +185,22 @@ static void reject_restricted(void *ud) {
     XML_StopParser(p->xp, XML_FALSE);
 }
 
+static int is_utf8(const XML_Char *encoding) {
+    static const char want[] = "UTF-8";
+    for (size_t i = 0; i < sizeof want - 1; i++) {
+        unsigned char c = (unsigned char)encoding[i];
+        if (c >= 'a' && c <= 'z') c = (unsigned char)(c - 'a' + 'A');
+        if (c != (unsigned char)want[i]) return 0;
+    }
+    return encoding[sizeof want - 1] == '\0';
+}
+
 static void on_xml_decl(void *ud, const XML_Char *version,
                         const XML_Char *encoding, int standalone) {
     (void)version;
     (void)standalone;
     sp_parser *p = ud;
-    p->xml_decl_seen = 1;
-    if (encoding && strcasecmp(encoding, "UTF-8") != 0) {
+    if (encoding && !is_utf8(encoding)) {
         p->error = SP_ERR_UNSUPPORTED_ENCODING;
         XML_StopParser(p->xp, XML_FALSE);
     }
@@ -396,13 +403,6 @@ static void check_parse(sp_parser *p, enum XML_Status status,
 static void flush_feed(sp_parser *p) {
     if (!p->feed_len) return;
     if (p->fatal) {
-        p->feed_len = 0;
-        return;
-    }
-    /* shortcut: repeated declarations are dropped without checking their encoding, upgrade when stream-restart handling consumes them before expat. */
-    if (p->xml_decl_seen && p->feed_len > 5 && memcmp(p->feed_buf, "<?xml", 5) == 0 &&
-        (p->feed_buf[5] == '?' || p->feed_buf[5] == ' ' || p->feed_buf[5] == '\t' ||
-         p->feed_buf[5] == '\r' || p->feed_buf[5] == '\n')) {
         p->feed_len = 0;
         return;
     }

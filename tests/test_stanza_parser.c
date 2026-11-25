@@ -69,6 +69,8 @@ static void expect_kinds(const sp_event_kind *want, size_t n) {
 #define HDR "<?xml version='1.0'?>" \
             "<stream:stream xmlns:stream='http://etherx.jabber.org/streams'" \
             " xmlns='jabber:client' to='im.example.com' version='1.0'>"
+#define HDR_NO_DECL "<stream:stream xmlns:stream='http://etherx.jabber.org/streams'" \
+                    " xmlns='jabber:client' to='im.example.com' version='1.0'>"
 #define STANZA_XML "<message from='romeo@example.net' to='juliet@im.example.com'" \
                    " type='chat' id='m1'><body>Hi &amp; bye</body></message>"
 
@@ -257,9 +259,12 @@ static void test_standalone_no_is_tolerated(void) {
     sp_parser *p = sp_parser_create(record, NULL);
     assert(p);
     reset_rec();
-    feed_str(p, "<?xml version='1.0' standalone='no'?>" HDR);
-    assert(rec_n == 1);
-    assert(rec[0].kind == SP_EV_STREAM_OPEN);
+    feed_str(p, "<?xml version='1.0' standalone='no'?>" HDR_NO_DECL
+                "<message><body>ok</body></message></stream:stream>");
+    const sp_event_kind want[] = { SP_EV_STREAM_OPEN, SP_EV_STANZA, SP_EV_STREAM_CLOSE };
+    expect_kinds(want, sizeof want / sizeof want[0]);
+    assert(rec[1].child_count == 1);
+    assert(strcmp(rec[1].child_text[0], "ok") == 0);
     sp_parser_destroy(p);
 }
 
