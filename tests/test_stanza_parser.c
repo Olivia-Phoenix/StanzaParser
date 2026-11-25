@@ -4,11 +4,17 @@
 #include <stdio.h>
 #include <string.h>
 
+#define REC_MAX_ATTRS 8
+#define REC_MAX_CHILDREN 8
+
 typedef struct {
     sp_event_kind kind;
     char local[64], ns[128], text[256];
-    char attrs[8][256];
+    char attrs[REC_MAX_ATTRS][256];
     size_t attr_count;
+    char child_local[REC_MAX_CHILDREN][64];
+    char child_text[REC_MAX_CHILDREN][256];
+    size_t child_count;
 } rec_event;
 
 static rec_event rec[64];
@@ -24,10 +30,17 @@ static int record(void *ud, const sp_event *e) {
         snprintf(r->local, sizeof r->local, "%s", e->root->local);
         snprintf(r->ns, sizeof r->ns, "%s", e->root->ns);
         snprintf(r->text, sizeof r->text, "%s", e->root->text);
-        r->attr_count = e->root->attr_count < 8 ? e->root->attr_count : 8;
+        r->attr_count = e->root->attr_count < REC_MAX_ATTRS ? e->root->attr_count : REC_MAX_ATTRS;
         for (size_t i = 0; i < r->attr_count; i++) {
             snprintf(r->attrs[i], sizeof r->attrs[i], "%s=%s",
                      e->root->attrs[i].local, e->root->attrs[i].value);
+        }
+        r->child_count = e->root->child_count < REC_MAX_CHILDREN ? e->root->child_count : REC_MAX_CHILDREN;
+        for (size_t i = 0; i < r->child_count; i++) {
+            snprintf(r->child_local[i], sizeof r->child_local[i], "%s",
+                     e->root->children[i].local);
+            snprintf(r->child_text[i], sizeof r->child_text[i], "%s",
+                     e->root->children[i].text);
         }
     }
     return 0;
@@ -53,6 +66,32 @@ static void expect_kinds(const sp_event_kind *want, size_t n) {
     for (size_t i = 0; i < n; i++) assert(rec[i].kind == want[i]);
 }
 
+#define HDR "<?xml version='1.0'?>" \
+            "<stream:stream xmlns:stream='http://etherx.jabber.org/streams'" \
+            " xmlns='jabber:client' to='im.example.com' version='1.0'>"
+#define STANZA_XML "<message from='romeo@example.net' to='juliet@im.example.com'" \
+                   " type='chat' id='m1'><body>Hi &amp; bye</body></message>"
+
+static void feed_sequence(sp_parser *p, int byte_by_byte) {
+    static const char *const parts[] = { HDR, STANZA_XML, "</stream:stream>" };
+    for (size_t i = 0; i < sizeof parts / sizeof parts[0]; i++) {
+        if (byte_by_byte) {
+            for (const char *c = parts[i]; *c; c++)
+                sp_parser_feed(p, (const unsigned char *)c, 1);
+        } else {
+            feed_str(p, parts[i]);
+        }
+    }
+}
+
+static void run_stanza_sequence(int byte_by_byte) {
+    sp_parser *p = sp_parser_create(record, NULL);
+    assert(p);
+    reset_rec();
+    feed_sequence(p, byte_by_byte);
+    sp_parser_destroy(p);
+}
+
 static void test_stream_open_event(void) {
     sp_parser *p = sp_parser_create(record, NULL);
     assert(p);
@@ -68,8 +107,57 @@ static void test_stream_open_event(void) {
     sp_parser_destroy(p);
 }
 
+static void test_stanza_event_and_tree(void) {
+    run_stanza_sequence(0);
+    const sp_event_kind want[] = { SP_EV_STREAM_OPEN, SP_EV_STANZA, SP_EV_STREAM_CLOSE };
+    expect_kinds(want, 3);
+
+    const rec_event *r = &rec[1];
+    assert(strcmp(r->local, "message") == 0);
+    assert(strcmp(r->ns, "jabber:client") == 0);
+    assert(has_attr(r, "from", "romeo@example.net"));
+    assert(has_attr(r, "to", "juliet@im.example.com"));
+    assert(has_attr(r, "type", "chat"));
+    assert(has_attr(r, "id", "m1"));
+    assert(r->child_count == 1);
+    assert(strcmp(r->child_local[0], "body") == 0);
+    assert(strcmp(r->child_text[0], "Hi & bye") == 0);
+}
+
+static void test_chunk_boundaries(void) {
+    run_stanza_sequence(0);
+    static rec_event whole[8];
+    assert(rec_n <= sizeof whole / sizeof whole[0]);
+    size_t whole_n = rec_n;
+    memcpy(whole, rec, whole_n * sizeof rec[0]);
+
+    run_stanza_sequence(1);
+    assert(rec_n == whole_n);
+    assert(memcmp(rec, whole, rec_n * sizeof rec[0]) == 0);
+}
+
+static void test_crlf_split_chunk(void) {
+    sp_parser *p = sp_parser_create(record, NULL);
+    assert(p);
+    reset_rec();
+    feed_str(p, HDR "<message><body>a\r");
+    feed_str(p, "\nb</body></message>");
+    const sp_event_kind want[] = { SP_EV_STREAM_OPEN, SP_EV_STANZA };
+    expect_kinds(want, 2);
+
+    const rec_event *r = &rec[1];
+    assert(strcmp(r->local, "message") == 0);
+    assert(r->child_count == 1);
+    assert(strcmp(r->child_local[0], "body") == 0);
+    assert(strcmp(r->child_text[0], "a\nb") == 0);
+    sp_parser_destroy(p);
+}
+
 int main(void) {
     test_stream_open_event();
+    test_stanza_event_and_tree();
+    test_chunk_boundaries();
+    test_crlf_split_chunk();
     printf("all tests passed\n");
     return 0;
 }
