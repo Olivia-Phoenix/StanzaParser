@@ -218,6 +218,8 @@ static void test_pi_rejected(void) { expect_restricted_xml("<?foo bar?>"); }
 static void test_doctype_rejected(void) { expect_restricted_xml("<!DOCTYPE stream:stream>"); }
 static void test_entity_decl_rejected(void) { expect_restricted_xml("<!ENTITY x \"y\">"); }
 static void test_entity_ref_rejected(void) { expect_restricted_xml("&x;"); }
+static void test_buried_doctype_rejected(void) { expect_restricted_xml("abc<!DOCTYPE stream:stream>"); }
+static void test_buried_entity_decl_rejected(void) { expect_restricted_xml("abc<!ENTITY x \"y\">"); }
 
 static void test_namespace_override_classification(void) {
     sp_parser *p = sp_parser_create(record, NULL);
@@ -252,6 +254,8 @@ int main(void) {
     test_doctype_rejected();
     test_entity_decl_rejected();
     test_entity_ref_rejected();
+    test_buried_doctype_rejected();
+    test_buried_entity_decl_rejected();
     printf("all tests passed\n");
     return 0;
 }

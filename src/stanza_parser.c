@@ -345,14 +345,16 @@ void sp_parser_destroy(sp_parser *p) {
 }
 
 /* Expat rejects a DTD declaration after the root element before invoking the
-   declaration handlers, so recognize those two markers on the failing chunk. */
+   declaration handlers, so find those markers anywhere in the failing chunk. */
 static int restricted_decl(const char *s, size_t len) {
-    while (len && (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n')) {
-        s++;
-        len--;
+    static const char *const marks[] = { "<!DOCTYPE", "<!ENTITY" };
+    static const size_t mark_len[] = { 9, 8 };
+    for (size_t m = 0; m < sizeof marks / sizeof marks[0]; m++) {
+        for (size_t i = 0; i + mark_len[m] <= len; i++) {
+            if (memcmp(s + i, marks[m], mark_len[m]) == 0) return 1;
+        }
     }
-    return (len >= 9 && memcmp(s, "<!DOCTYPE", 9) == 0) ||
-           (len >= 8 && memcmp(s, "<!ENTITY", 8) == 0);
+    return 0;
 }
 
 static void check_parse(sp_parser *p, enum XML_Status status,
