@@ -9,6 +9,7 @@
 
 typedef struct {
     sp_event_kind kind;
+    int root_null;
     char local[64], ns[128], text[256];
     char attrs[REC_MAX_ATTRS][256];
     size_t attr_count;
@@ -26,6 +27,7 @@ static int record(void *ud, const sp_event *e) {
     rec_event *r = &rec[rec_n++];
     memset(r, 0, sizeof *r);
     r->kind = e->kind;
+    r->root_null = (e->root == NULL);
     if (e->root) {
         snprintf(r->local, sizeof r->local, "%s", e->root->local);
         snprintf(r->ns, sizeof r->ns, "%s", e->root->ns);
@@ -73,6 +75,13 @@ static void expect_kinds(const sp_event_kind *want, size_t n) {
                     " xmlns='jabber:client' to='im.example.com' version='1.0'>"
 #define STANZA_XML "<message from='romeo@example.net' to='juliet@im.example.com'" \
                    " type='chat' id='m1'><body>Hi &amp; bye</body></message>"
+#define H "<?xml version='1.0'?>" \
+          "<stream:stream xmlns:stream='http://etherx.jabber.org/streams'" \
+          " xmlns='jabber:client' version='1.0'>"
+#define H_NO_DECL "<stream:stream xmlns:stream='http://etherx.jabber.org/streams'" \
+                  " xmlns='jabber:client' version='1.0'>"
+#define TLS_PROCEED "<proceed xmlns='urn:ietf:params:xml:ns:xmpp-tls'/>"
+#define AFTER_MESSAGE "<message id='after'><body>ok</body></message>"
 
 static void feed_sequence(sp_parser *p, int byte_by_byte) {
     static const char *const parts[] = { HDR, STANZA_XML, "</stream:stream>" };
@@ -289,6 +298,80 @@ static void test_namespace_override_classification(void) {
     sp_parser_destroy(p);
 }
 
+static void feed_restart(sp_parser *p, int byte_by_byte, int with_decl) {
+    char input[1024];
+    const char *header2 = with_decl ? H : H_NO_DECL;
+    int n = snprintf(input, sizeof input, "%s%s%s%s", H, TLS_PROCEED, header2, AFTER_MESSAGE);
+    assert(n > 0 && (size_t)n < sizeof input);
+    if (!byte_by_byte) {
+        feed_str(p, input);
+        return;
+    }
+    for (size_t i = 0; i < (size_t)n; i++)
+        sp_parser_feed(p, (const unsigned char *)&input[i], 1);
+}
+
+static void expect_restart_events(void) {
+    static const sp_event_kind want[] = { SP_EV_STREAM_OPEN, SP_EV_OTHER_TOP,
+                                          SP_EV_STREAM_REPLACED, SP_EV_STREAM_OPEN,
+                                          SP_EV_STANZA };
+    expect_kinds(want, sizeof want / sizeof want[0]);
+    assert(rec[2].root_null);
+    assert(rec[4].child_count == 1);
+    assert(strcmp(rec[4].child_text[0], "ok") == 0);
+}
+
+static void test_restart_with_declaration(void) {
+    sp_parser *p = sp_parser_create(record, NULL);
+    assert(p);
+    reset_rec();
+    feed_restart(p, 0, 1);
+    expect_restart_events();
+    sp_parser_destroy(p);
+}
+
+static void test_restart_without_declaration(void) {
+    sp_parser *p = sp_parser_create(record, NULL);
+    assert(p);
+    reset_rec();
+    feed_restart(p, 0, 0);
+    expect_restart_events();
+    sp_parser_destroy(p);
+}
+
+static void test_restart_split_at_every_byte(void) {
+    sp_parser *p = sp_parser_create(record, NULL);
+    assert(p);
+    reset_rec();
+    feed_restart(p, 1, 1);
+    expect_restart_events();
+    sp_parser_destroy(p);
+}
+
+static void test_cdata_markers_are_text(void) {
+    sp_parser *p = sp_parser_create(record, NULL);
+    assert(p);
+    reset_rec();
+    feed_str(p, H "<message><body><![CDATA[<stream:stream <?xml version='1.0'?>]]>"
+                  "</body></message>");
+    static const sp_event_kind want[] = { SP_EV_STREAM_OPEN, SP_EV_STANZA };
+    expect_kinds(want, sizeof want / sizeof want[0]);
+    assert(rec[1].child_count == 1);
+    assert(strcmp(rec[1].child_text[0], "<stream:stream <?xml version='1.0'?>") == 0);
+    sp_parser_destroy(p);
+}
+
+static void test_clean_close(void) {
+    sp_parser *p = sp_parser_create(record, NULL);
+    assert(p);
+    reset_rec();
+    feed_str(p, H "</stream:stream>" H);
+    static const sp_event_kind want[] = { SP_EV_STREAM_OPEN, SP_EV_STREAM_CLOSE,
+                                          SP_EV_STREAM_OPEN };
+    expect_kinds(want, sizeof want / sizeof want[0]);
+    sp_parser_destroy(p);
+}
+
 int main(void) {
     test_stream_open_event();
     test_stanza_event_and_tree();
@@ -307,6 +390,11 @@ int main(void) {
     test_malformed_xml();
     test_inter_stanza_whitespace();
     test_standalone_no_is_tolerated();
+    test_restart_with_declaration();
+    test_restart_without_declaration();
+    test_restart_split_at_every_byte();
+    test_cdata_markers_are_text();
+    test_clean_close();
     printf("all tests passed\n");
     return 0;
 }

@@ -8,6 +8,10 @@
 #define SP_MAX_DEPTH 64
 #define SP_MAX_TEXT_BYTES 1048576
 #define SP_FEED_BUF 8192
+#define SP_HOLD_MAX 16
+
+static const char sp_decl_mark[] = "<?xml";
+static const char sp_stream_mark[] = "<stream:stream";
 
 typedef struct sp_arena_block {
     struct sp_arena_block *next;
@@ -34,6 +38,11 @@ struct sp_parser {
     sp_build *stack[SP_MAX_DEPTH + 1];
     unsigned char feed_buf[SP_FEED_BUF];
     size_t feed_len;
+    char hold[SP_HOLD_MAX];
+    size_t hold_len;
+    int between;         /* no parser until the next non-whitespace byte */
+    int awaiting_header; /* restart markers are ignored until STREAM_OPEN */
+    int in_cdata;
 };
 
 static void *arena_alloc(sp_parser *p, size_t n) {
@@ -285,6 +294,7 @@ static void on_start(void *ud, const XML_Char *name, const XML_Char **atts) {
         return;
     }
     if (p->depth == 1) {
+        p->awaiting_header = 0;
         emit(p, SP_EV_STREAM_OPEN, &n->node);
         return;
     }
@@ -333,16 +343,18 @@ static void on_text(void *ud, const XML_Char *s, int len) {
     }
 }
 
-sp_parser *sp_parser_create(sp_event_fn cb, void *userdata) {
-    sp_parser *p = calloc(1, sizeof *p);
-    if (!p) return NULL;
+static void on_start_cdata(void *ud) { ((sp_parser *)ud)->in_cdata = 1; }
+static void on_end_cdata(void *ud) { ((sp_parser *)ud)->in_cdata = 0; }
+
+/* Every parser, including restart parsers, gets the same handler set. */
+static int init_xp(sp_parser *p) {
     p->xp = XML_ParserCreateNS("UTF-8", SP_NS_SEP);
     if (!p->xp) {
-        free(p);
-        return NULL;
+        p->error = SP_ERR_RESOURCE_LIMIT;
+        p->fatal = 1;
+        emit_error(p);
+        return 0;
     }
-    p->cb = cb;
-    p->userdata = userdata;
     XML_SetUserData(p->xp, p);
     XML_SetReturnNSTriplet(p->xp, 0);
     XML_SetElementHandler(p->xp, on_start, on_end);
@@ -356,6 +368,23 @@ sp_parser *sp_parser_create(sp_event_fn cb, void *userdata) {
     XML_SetExternalEntityRefHandler(p->xp, on_external_entity_ref);
     XML_SetSkippedEntityHandler(p->xp, on_skipped_entity);
     XML_SetXmlDeclHandler(p->xp, on_xml_decl);
+    XML_SetStartCdataSectionHandler(p->xp, on_start_cdata);
+    XML_SetEndCdataSectionHandler(p->xp, on_end_cdata);
+    p->between = 0;
+    p->awaiting_header = 1;
+    p->in_cdata = 0;
+    p->depth = 0;
+    p->feed_len = 0;
+    return 1;
+}
+
+sp_parser *sp_parser_create(sp_event_fn cb, void *userdata) {
+    sp_parser *p = calloc(1, sizeof *p);
+    if (!p) return NULL;
+    p->cb = cb;
+    p->userdata = userdata;
+    p->between = 1;
+    p->awaiting_header = 1;
     return p;
 }
 
@@ -395,6 +424,7 @@ static void check_parse(sp_parser *p, enum XML_Status status,
     XML_ParserFree(p->xp);
     p->xp = NULL;
     p->fatal = 1;
+    p->hold_len = 0;
 }
 
 /* Expat may defer input from a non-final parse until the next call; flushing
@@ -411,12 +441,83 @@ static void flush_feed(sp_parser *p) {
     p->feed_len = 0;
 }
 
+static int xml_space(unsigned char c) {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+static int marker_match(const char *s, size_t n) {
+    return n > 0 && s[0] == '<' &&
+           ((n <= sizeof sp_decl_mark - 1 && memcmp(s, sp_decl_mark, n) == 0) ||
+            (n <= sizeof sp_stream_mark - 1 && memcmp(s, sp_stream_mark, n) == 0));
+}
+
+static size_t marker_complete(const char *s, size_t n) {
+    if (n == sizeof sp_decl_mark - 1 && memcmp(s, sp_decl_mark, n) == 0) return n;
+    if (n == sizeof sp_stream_mark - 1 && memcmp(s, sp_stream_mark, n) == 0) return n;
+    return 0;
+}
+
+static void feed_raw(sp_parser *p, const unsigned char *s, size_t n) {
+    for (size_t i = 0; i < n && !p->fatal; i++) {
+        p->feed_buf[p->feed_len++] = s[i];
+        if (s[i] == '>' || s[i] == ';' || p->feed_len == sizeof p->feed_buf) flush_feed(p);
+    }
+}
+
+static void restart_stream(sp_parser *p, const unsigned char *marker, size_t marker_len) {
+    flush_feed(p);
+    if (p->fatal) return;
+    if (p->depth > 0) emit(p, SP_EV_STREAM_REPLACED, NULL);
+    XML_ParserFree(p->xp);
+    p->xp = NULL;
+    p->between = 1;
+    p->hold_len = 0;
+    p->error = SP_ERR_NONE;
+    if (!init_xp(p)) return;
+    feed_raw(p, marker, marker_len);
+}
+
 sp_feed_result sp_parser_feed(sp_parser *p, const unsigned char *data, size_t len) {
     if (!p || p->fatal) return SP_FEED_FATAL;
     for (size_t i = 0; i < len; i++) {
         if (p->fatal) break;
-        p->feed_buf[p->feed_len++] = data[i];
-        if (data[i] == '>' || data[i] == ';' || p->feed_len == sizeof p->feed_buf) flush_feed(p);
+        unsigned char c = data[i];
+        if (p->between) {
+            if (xml_space(c)) continue;
+            if (!init_xp(p)) break;
+        }
+        int scan = !p->in_cdata && !p->awaiting_header && p->depth <= 1;
+        if (p->hold_len) {
+            if (!scan) {
+                feed_raw(p, (const unsigned char *)p->hold, p->hold_len);
+                p->hold_len = 0;
+                if (p->fatal) break;
+            } else {
+                char next[SP_HOLD_MAX + 1];
+                memcpy(next, p->hold, p->hold_len);
+                next[p->hold_len] = (char)c;
+                size_t n = p->hold_len + 1;
+                size_t complete = marker_complete(next, n);
+                if (complete) {
+                    restart_stream(p, (const unsigned char *)next, complete);
+                    continue;
+                }
+                if (n < SP_HOLD_MAX && marker_match(next, n)) {
+                    memcpy(p->hold, next, n);
+                    p->hold_len = n;
+                    continue;
+                }
+                feed_raw(p, (const unsigned char *)p->hold, p->hold_len);
+                p->hold_len = 0;
+                if (p->fatal) break;
+            }
+        }
+        if (scan && c == '<') {
+            p->hold[0] = (char)c;
+            p->hold_len = 1;
+            continue;
+        }
+        feed_raw(p, &c, 1);
     }
     return p->fatal ? SP_FEED_FATAL : SP_FEED_OK;
 }
