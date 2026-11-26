@@ -7,6 +7,7 @@ find_package(EXPAT REQUIRED)
 
 add_library(stanzaparser STATIC src/stanza_parser.c)
 target_include_directories(stanzaparser PUBLIC include)
+target_link_libraries(stanzaparser PUBLIC EXPAT::EXPAT)
 
 enable_testing()
 

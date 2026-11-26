@@ -37,6 +37,8 @@ struct sp_parser {
     sp_build *stack[SP_MAX_DEPTH + 1];
     unsigned char feed_buf[SP_FEED_BUF];
     size_t feed_len;
+    size_t tag_bytes; /* raw bytes in the current markup construct */
+    char tag_quote;   /* quote character inside that construct, if any */
     char hold[SP_HOLD_MAX];
     size_t hold_len;
     int between;         /* no parser until the next non-whitespace byte */
@@ -196,6 +198,7 @@ static void reject_restricted(void *ud) {
 
 static int is_utf8(const XML_Char *encoding) {
     static const char want[] = "UTF-8";
+    if (!encoding || strlen(encoding) != sizeof want - 1) return 0;
     for (size_t i = 0; i < sizeof want - 1; i++) {
         unsigned char c = (unsigned char)encoding[i];
         if (c >= 'a' && c <= 'z') c = (unsigned char)(c - 'a' + 'A');
@@ -281,7 +284,7 @@ static void on_skipped_entity(void *ud, const XML_Char *name, int is_parameter_e
 
 static void on_start(void *ud, const XML_Char *name, const XML_Char **atts) {
     sp_parser *p = ud;
-    if (p->fatal || p->aborted) return;
+    if (p->fatal || p->aborted || p->error != SP_ERR_NONE) return;
     p->depth++;
     if (p->depth > SP_MAX_DEPTH) {
         if (p->error == SP_ERR_NONE) p->error = SP_ERR_RESOURCE_LIMIT;
@@ -289,9 +292,32 @@ static void on_start(void *ud, const XML_Char *name, const XML_Char **atts) {
         return;
     }
 
+    if (p->depth == 1) {
+        /* Expat reports expanded names, so the raw prefix cannot be enforced here. */
+        static const char stream_ns[] = "http://etherx.jabber.org/streams";
+        size_t root_ns_len;
+        const char *root_local = split_name(name, &root_ns_len);
+        if (root_ns_len != sizeof stream_ns - 1 ||
+            memcmp(name, stream_ns, root_ns_len) != 0 || strcmp(root_local, "stream") != 0) {
+            if (p->error == SP_ERR_NONE) p->error = SP_ERR_NOT_WELL_FORMED;
+            XML_StopParser(p->xp, XML_FALSE);
+            return;
+        }
+    }
+
+    size_t name_bytes = strlen(name);
+    for (size_t i = 0; atts[i]; i += 2)
+        name_bytes += strlen(atts[i]) + strlen(atts[i + 1]);
+    if (name_bytes > SP_MAX_TEXT_BYTES) {
+        if (p->error == SP_ERR_NONE) p->error = SP_ERR_RESOURCE_LIMIT;
+        XML_StopParser(p->xp, XML_FALSE);
+        return;
+    }
+
     sp_build *n = new_node(p, name, atts);
     if (!n) {
-        p->fatal = 1;
+        if (p->error == SP_ERR_NONE) p->error = SP_ERR_RESOURCE_LIMIT;
+        XML_StopParser(p->xp, XML_FALSE);
         arena_reset(p);
         return;
     }
@@ -301,7 +327,8 @@ static void on_start(void *ud, const XML_Char *name, const XML_Char **atts) {
         return;
     }
     if (p->depth > 2 && !add_child(p, p->stack[p->depth - 1], n)) {
-        p->fatal = 1;
+        if (p->error == SP_ERR_NONE) p->error = SP_ERR_RESOURCE_LIMIT;
+        XML_StopParser(p->xp, XML_FALSE);
         arena_reset(p);
         return;
     }
@@ -317,7 +344,7 @@ static int is_stanza(const sp_node *n) {
 static void on_end(void *ud, const XML_Char *name) {
     (void)name;
     sp_parser *p = ud;
-    if (p->fatal || p->aborted) return;
+    if (p->fatal || p->aborted || p->error != SP_ERR_NONE) return;
     if (p->depth == 1) {
         p->depth = 0;
         emit(p, SP_EV_STREAM_CLOSE, NULL);
@@ -327,7 +354,8 @@ static void on_end(void *ud, const XML_Char *name) {
 
     sp_build *n = p->stack[p->depth];
     if (!finish_children(p, n)) {
-        p->fatal = 1;
+        if (p->error == SP_ERR_NONE) p->error = SP_ERR_RESOURCE_LIMIT;
+        XML_StopParser(p->xp, XML_FALSE);
         arena_reset(p);
         return;
     }
@@ -336,9 +364,21 @@ static void on_end(void *ud, const XML_Char *name) {
         emit(p, is_stanza(&n->node) ? SP_EV_STANZA : SP_EV_OTHER_TOP, &n->node);
 }
 
+static int xml_space(unsigned char c);
+
 static void on_text(void *ud, const XML_Char *s, int len) {
     sp_parser *p = ud;
-    if (p->fatal || p->aborted || p->depth < 2) return;
+    if (p->fatal || p->aborted || p->error != SP_ERR_NONE) return;
+    if (p->depth == 1) {
+        for (int i = 0; i < len; i++) {
+            if (xml_space((unsigned char)s[i])) continue;
+            if (p->error == SP_ERR_NONE) p->error = SP_ERR_NOT_WELL_FORMED;
+            XML_StopParser(p->xp, XML_FALSE);
+            return;
+        }
+        return;
+    }
+    if (p->depth < 2) return;
     sp_build *n = p->stack[p->depth];
     if (n->text_len + (size_t)len > SP_MAX_TEXT_BYTES) {
         if (p->error == SP_ERR_NONE) p->error = SP_ERR_RESOURCE_LIMIT;
@@ -346,7 +386,8 @@ static void on_text(void *ud, const XML_Char *s, int len) {
         return;
     }
     if (!append_text(p, n, s, (size_t)len)) {
-        p->fatal = 1;
+        if (p->error == SP_ERR_NONE) p->error = SP_ERR_RESOURCE_LIMIT;
+        XML_StopParser(p->xp, XML_FALSE);
         arena_reset(p);
     }
 }
@@ -383,6 +424,8 @@ static int init_xp(sp_parser *p) {
     p->in_cdata = 0;
     p->depth = 0;
     p->feed_len = 0;
+    p->tag_bytes = 0;
+    p->tag_quote = 0;
     return 1;
 }
 
@@ -427,6 +470,9 @@ static void check_parse(sp_parser *p, enum XML_Status status,
         else
             p->error = SP_ERR_NOT_WELL_FORMED;
     }
+    /* Stream-level text can stop parsing before expat reaches a buried DTD. */
+    if (p->error == SP_ERR_NOT_WELL_FORMED && restricted_decl(chunk, len))
+        p->error = SP_ERR_RESTRICTED_XML;
     if (p->error == SP_ERR_NONE) return;
     emit_error(p);
     XML_ParserFree(p->xp);
@@ -467,8 +513,24 @@ static size_t marker_complete(const char *s, size_t n) {
 
 static void feed_raw(sp_parser *p, const unsigned char *s, size_t n) {
     for (size_t i = 0; i < n && !p->fatal && !p->aborted; i++) {
-        p->feed_buf[p->feed_len++] = s[i];
-        if (s[i] == '>' || s[i] == ';' || p->feed_len == sizeof p->feed_buf) flush_feed(p);
+        unsigned char c = s[i];
+        if (c == '<' && !p->tag_bytes) {
+            p->tag_bytes = 1;
+            p->tag_quote = 0;
+        } else if (p->tag_bytes) {
+            /* Expat defers long tags across feeds, so cap raw markup too. */
+            if (++p->tag_bytes > SP_MAX_TEXT_BYTES) {
+                if (p->error == SP_ERR_NONE) p->error = SP_ERR_RESOURCE_LIMIT;
+                check_parse(p, XML_STATUS_OK, (const char *)&c, 1);
+                return;
+            }
+            if (p->tag_quote) {
+                if (c == (unsigned char)p->tag_quote) p->tag_quote = 0;
+            } else if (c == '\'' || c == '"') p->tag_quote = (char)c;
+            else if (c == '>') p->tag_bytes = 0;
+        }
+        p->feed_buf[p->feed_len++] = c;
+        if (c == '>' || c == ';' || p->feed_len == sizeof p->feed_buf) flush_feed(p);
     }
 }
 
@@ -485,6 +547,8 @@ static void restart_stream(sp_parser *p, const unsigned char *marker, size_t mar
         p->awaiting_header = 1;
         p->depth = 0;
         p->feed_len = 0;
+        p->tag_bytes = 0;
+        p->tag_quote = 0;
         p->in_cdata = 0;
         return;
     }

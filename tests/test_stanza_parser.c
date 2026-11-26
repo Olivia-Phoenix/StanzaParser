@@ -197,17 +197,17 @@ static void test_top_level_kinds(void) {
 typedef struct {
     sp_event_kind kind[8];
     sp_error error[8];
-    size_t n;
+    size_t n, errors;
 } err_rec;
 
 static int record_error(void *ud, const sp_event *e) {
     err_rec *r = ud;
-    if (e->kind != SP_EV_ERROR) return 0;
     if (r->n < sizeof r->kind / sizeof r->kind[0]) {
         r->kind[r->n] = e->kind;
         r->error[r->n] = e->error;
         r->n++;
     }
+    if (e->kind == SP_EV_ERROR) r->errors++;
     return 0;
 }
 
@@ -219,11 +219,13 @@ static void expect_restricted_xml(const char *bad) {
     int n = snprintf(input, sizeof input, "%s%s", HDR, bad);
     assert(n > 0 && (size_t)n < sizeof input);
     assert(sp_parser_feed(p, (const unsigned char *)input, (size_t)n) == SP_FEED_FATAL);
-    assert(r.n == 1);
-    assert(r.kind[0] == SP_EV_ERROR);
-    assert(r.error[0] == SP_ERR_RESTRICTED_XML);
+    assert(r.n == 2);
+    assert(r.errors == 1);
+    assert(r.kind[1] == SP_EV_ERROR);
+    assert(r.error[1] == SP_ERR_RESTRICTED_XML);
     assert(sp_parser_feed(p, (const unsigned char *)"x", 1) == SP_FEED_FATAL);
-    assert(r.n == 1);
+    assert(r.n == 2);
+    assert(r.errors == 1);
     sp_parser_destroy(p);
 }
 
@@ -235,26 +237,38 @@ static void test_entity_ref_rejected(void) { expect_restricted_xml("&x;"); }
 static void test_buried_doctype_rejected(void) { expect_restricted_xml("abc<!DOCTYPE stream:stream>"); }
 static void test_buried_entity_decl_rejected(void) { expect_restricted_xml("abc<!ENTITY x \"y\">"); }
 
-static void expect_error(const char *input, sp_error want) {
+static void expect_error(const char *input, sp_error want, size_t total_events) {
     err_rec r = { 0 };
     sp_parser *p = sp_parser_create(record_error, &r);
     assert(p);
     assert(sp_parser_feed(p, (const unsigned char *)input, strlen(input)) == SP_FEED_FATAL);
-    assert(r.n == 1);
-    assert(r.kind[0] == SP_EV_ERROR);
-    assert(r.error[0] == want);
+    assert(r.n == total_events);
+    assert(r.errors == 1);
+    assert(r.kind[r.n - 1] == SP_EV_ERROR);
+    assert(r.error[r.n - 1] == want);
     assert(sp_parser_feed(p, (const unsigned char *)"x", 1) == SP_FEED_FATAL);
-    assert(r.n == 1);
+    assert(r.n == total_events);
+    assert(r.errors == 1);
     sp_parser_destroy(p);
 }
 
 static void test_non_utf8_decl(void) {
     expect_error("<?xml version='1.0' encoding='ISO-8859-1'?>" HDR,
-                 SP_ERR_UNSUPPORTED_ENCODING);
+                 SP_ERR_UNSUPPORTED_ENCODING, 1);
 }
 
 static void test_malformed_xml(void) {
-    expect_error(HDR "<message><body></message>", SP_ERR_NOT_WELL_FORMED);
+    expect_error(HDR "<message><body></message>", SP_ERR_NOT_WELL_FORMED, 2);
+}
+
+static void test_invalid_stream_root(void) {
+    expect_error("<foo/>", SP_ERR_NOT_WELL_FORMED, 1);
+    expect_error("<x:stream xmlns:x='urn:evil'/>", SP_ERR_NOT_WELL_FORMED, 1);
+    expect_error("<stream:stream xmlns:stream='urn:evil'/>", SP_ERR_NOT_WELL_FORMED, 1);
+}
+
+static void test_stream_level_text(void) {
+    expect_error(HDR "junk<message/>", SP_ERR_NOT_WELL_FORMED, 2);
 }
 
 static void test_inter_stanza_whitespace(void) {
@@ -298,6 +312,41 @@ static void test_namespace_override_classification(void) {
     assert(strcmp(rec[2].ns, "urn:example:ext") == 0);
     assert(rec[2].child_count == 1);
     assert(strcmp(rec[2].child_local[0], "message") == 0);
+    sp_parser_destroy(p);
+}
+
+static void test_inner_whitespace_retained(void) {
+    sp_parser *p = sp_parser_create(record, NULL);
+    assert(p);
+    reset_rec();
+    feed_str(p, HDR "<message><body>a b</body></message>");
+    static const sp_event_kind want[] = { SP_EV_STREAM_OPEN, SP_EV_STANZA };
+    expect_kinds(want, sizeof want / sizeof want[0]);
+    assert(rec[1].child_count == 1);
+    assert(strcmp(rec[1].child_text[0], "a b") == 0);
+    sp_parser_destroy(p);
+}
+
+static void test_server_stanza_classification(void) {
+    static const char *const names[] = { "message", "presence", "iq" };
+    sp_parser *p = sp_parser_create(record, NULL);
+    assert(p);
+    reset_rec();
+    feed_str(p, "<?xml version='1.0'?>"
+                "<stream:stream xmlns:stream='http://etherx.jabber.org/streams'"
+                " xmlns='jabber:server' version='1.0'>");
+    char stanza[32];
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
+        snprintf(stanza, sizeof stanza, "<%s/>", names[i]);
+        feed_str(p, stanza);
+    }
+    static const sp_event_kind want[] = { SP_EV_STREAM_OPEN, SP_EV_STANZA,
+                                          SP_EV_STANZA, SP_EV_STANZA };
+    expect_kinds(want, sizeof want / sizeof want[0]);
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
+        assert(strcmp(rec[i + 1].local, names[i]) == 0);
+        assert(strcmp(rec[i + 1].ns, "jabber:server") == 0);
+    }
     sp_parser_destroy(p);
 }
 
@@ -390,7 +439,7 @@ static void test_depth_limit(void) {
     }
     memcpy(w, "</stream:stream>", 16);
     w[16] = '\0';
-    expect_error(input, SP_ERR_RESOURCE_LIMIT);
+    expect_error(input, SP_ERR_RESOURCE_LIMIT, 2);
 }
 
 static void test_text_limit(void) {
@@ -402,7 +451,25 @@ static void test_text_limit(void) {
     memcpy(input, HDR "<message><body>", prefix);
     memset(input + prefix, 'a', n);
     memcpy(input + prefix + n, "</body></message>", suffix + 1);
-    expect_error(input, SP_ERR_RESOURCE_LIMIT);
+    expect_error(input, SP_ERR_RESOURCE_LIMIT, 2);
+    free(input);
+}
+
+static void test_attribute_limit(void) {
+    static const char root_open[] =
+        "<stream:stream xmlns:stream='http://etherx.jabber.org/streams'"
+        " xmlns='jabber:client' a='";
+    const size_t prefix = sizeof root_open - 1;
+    const size_t n = SP_MAX_TEXT_BYTES + 1;
+    char *input = malloc(prefix + n + 3);
+    assert(input);
+    for (int with_quote_gt = 0; with_quote_gt < 2; with_quote_gt++) {
+        memcpy(input, root_open, prefix);
+        memset(input + prefix, 'a', n);
+        if (with_quote_gt) input[prefix] = '>';
+        memcpy(input + prefix + n, "'>", 3);
+        expect_error(input, SP_ERR_RESOURCE_LIMIT, 1);
+    }
     free(input);
 }
 
@@ -509,6 +576,8 @@ int main(void) {
     test_crlf_split_chunk();
     test_top_level_kinds();
     test_namespace_override_classification();
+    test_inner_whitespace_retained();
+    test_server_stanza_classification();
     test_comment_rejected();
     test_pi_rejected();
     test_doctype_rejected();
@@ -518,6 +587,8 @@ int main(void) {
     test_buried_entity_decl_rejected();
     test_non_utf8_decl();
     test_malformed_xml();
+    test_invalid_stream_root();
+    test_stream_level_text();
     test_inter_stanza_whitespace();
     test_standalone_no_is_tolerated();
     test_restart_with_declaration();
@@ -527,6 +598,7 @@ int main(void) {
     test_clean_close();
     test_depth_limit();
     test_text_limit();
+    test_attribute_limit();
     test_callback_abort();
     test_callback_abort_on_restart();
     test_full_fsm_flow();
