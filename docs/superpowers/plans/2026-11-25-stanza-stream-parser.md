@@ -6,7 +6,7 @@
 
 **Architecture:** Expat in push mode with namespace processing owns XML well-formedness, UTF-8 and entity expansion. A thin layer rejects XMPP-prohibited constructs, builds a per-event arena tree, classifies depth-1 elements, and detects stream restarts. Event data is valid only during the synchronous callback.
 
-**Tech Stack:** C11, CMake ≥ 3.16, Expat ≥ 2.5 (`find_package(EXPAT)`), ctest + assert-based C tests.
+**Tech Stack:** C11, CMake ≥ 3.16, Expat ≥ 2.6.0 (`find_package(EXPAT 2.6.0)`), ctest + assert-based C tests.
 
 **Spec:** `docs/superpowers/specs/2026-11-25-stanza-stream-parser-design.md`
 
@@ -82,7 +82,7 @@ static void expect_kinds(const sp_event_kind *want, size_t n);
 
 - [ ] **Step 2: Add build files**
 
-`CMakeLists.txt`: `cmake_minimum_required(VERSION 3.16)`, `project(stanzaparser C)`, `set(CMAKE_C_STANDARD 11)`, `find_package(EXPAT REQUIRED)`, static library `stanzaparser` from `src/stanza_parser.c` with `include/` public include dir, `enable_testing()`, test executable `test_stanza_parser` linked to `stanzaparser` and `EXPAT::EXPAT`, `add_test(NAME unit COMMAND test_stanza_parser)`. `.gitignore`: `build/`.
+`CMakeLists.txt`: `cmake_minimum_required(VERSION 3.16)`, `project(stanzaparser C)`, `set(CMAKE_C_STANDARD 11)`, `find_package(EXPAT 2.6.0 REQUIRED)`, static library `stanzaparser` from `src/stanza_parser.c` with `include/` public include dir, `enable_testing()`, test executable `test_stanza_parser` linked to `stanzaparser` and `EXPAT::EXPAT`, `add_test(NAME unit COMMAND test_stanza_parser)`. `.gitignore`: `build/`.
 
 - [ ] **Step 3: Run tests to verify failure**
 

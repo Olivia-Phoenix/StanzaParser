@@ -519,6 +519,38 @@ static void test_attribute_limit(void) {
     free(input);
 }
 
+/* An unterminated comment cannot evade the raw-markup cap by containing '>'. */
+static void test_incomplete_markup_limit(void) {
+    static const char prefix[] = HDR "<!--";
+    const size_t n = SP_MAX_TEXT_BYTES + 2;
+    char *input = malloc(sizeof prefix - 1 + n + 1);
+    assert(input);
+    memcpy(input, prefix, sizeof prefix - 1);
+    for (size_t i = 0; i < n; i++)
+        input[sizeof prefix - 1 + i] = (i & 1u) ? '>' : '<';
+    input[sizeof prefix - 1 + n] = '\0';
+    expect_error(input, SP_ERR_RESOURCE_LIMIT, 2);
+    free(input);
+}
+
+/* A false comment terminator must not disarm the raw-markup cap. */
+static void test_comment_false_end_limit(void) {
+    static const char prefix[] = HDR "<message><!-->";
+    const size_t n = SP_MAX_TEXT_BYTES + 3;
+    char *input = malloc(sizeof prefix - 1 + n + 1);
+    assert(input);
+    memcpy(input, prefix, sizeof prefix - 1);
+    size_t pos = 0;
+    while (pos + 3 <= n) {
+        memcpy(input + sizeof prefix - 1 + pos, "<a>", 3);
+        pos += 3;
+    }
+    while (pos < n) input[sizeof prefix - 1 + pos++] = 'x';
+    input[sizeof prefix - 1 + n] = '\0';
+    expect_error(input, SP_ERR_RESOURCE_LIMIT, 2);
+    free(input);
+}
+
 typedef struct { size_t n; } abort_rec;
 
 /* Forwards to record(), then returns 1 for a stanza to abort that feed. */
@@ -620,10 +652,46 @@ static void test_full_fsm_flow(void) {
     sp_parser_destroy(p);
 }
 
+/* A complete element at the exact end of a feed must be delivered before
+ * sp_parser_feed() returns, with no trailing input needed to flush it. The
+ * entity makes feed_raw flush at ';', leaving a partial token; the following
+ * tag-end flush is too small for Expat's deferral heuristic, which is the
+ * condition this test pins. */
+static void test_complete_event_without_trailing_input(void) {
+    static const char *const parts[] = { HDR, "<message id='m&amp;n'/>" };
+
+    for (int bytewise = 0; bytewise <= 1; bytewise++) {
+        sp_parser *p = sp_parser_create(record, NULL);
+        assert(p);
+        reset_rec();
+
+        for (size_t i = 0; i < sizeof parts / sizeof parts[0]; i++) {
+            if (bytewise) {
+                for (const char *c = parts[i]; *c; c++)
+                    assert(sp_parser_feed(p, (const unsigned char *)c, 1)
+                           == SP_FEED_OK);
+            } else {
+                feed_str(p, parts[i]);
+            }
+            if (i == 0) {
+                assert(rec_n == 1);
+                assert(rec[0].kind == SP_EV_STREAM_OPEN);
+            }
+        }
+
+        assert(rec_n == 2);
+        assert(rec[1].kind == SP_EV_STANZA);
+        assert(strcmp(rec[1].local, "message") == 0);
+        assert(has_attr(&rec[1], "id", "m&n"));
+        sp_parser_destroy(p);
+    }
+}
+
 /* Runs every test; prints a line and returns 0 when all assertions pass. */
 int main(void) {
     test_stream_open_event();
     test_stanza_event_and_tree();
+    test_complete_event_without_trailing_input();
     test_chunk_boundaries();
     test_crlf_split_chunk();
     test_top_level_kinds();
@@ -651,6 +719,8 @@ int main(void) {
     test_depth_limit();
     test_text_limit();
     test_attribute_limit();
+    test_incomplete_markup_limit();
+    test_comment_false_end_limit();
     test_callback_abort();
     test_callback_abort_on_restart();
     test_full_fsm_flow();

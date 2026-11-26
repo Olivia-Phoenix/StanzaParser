@@ -3,7 +3,7 @@ project(stanzaparser C)
 
 set(CMAKE_C_STANDARD 11)
 
-find_package(EXPAT REQUIRED)
+find_package(EXPAT 2.6.0 REQUIRED) # XML_SetReparseDeferralEnabled
 
 add_library(stanzaparser STATIC src/stanza_parser.c)
 target_include_directories(stanzaparser PUBLIC include)

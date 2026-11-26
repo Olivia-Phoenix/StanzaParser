@@ -8,6 +8,11 @@
 #define SP_FEED_BUF 8192
 #define SP_HOLD_MAX 16
 
+/* The synchronous-event guarantee needs Expat's reparse-deferral control. */
+#if XML_MAJOR_VERSION < 2 || (XML_MAJOR_VERSION == 2 && XML_MINOR_VERSION < 6)
+#error "StanzaParser requires Expat 2.6.0 or newer"
+#endif
+
 static const char sp_decl_mark[] = "<?xml";
 static const char sp_stream_mark[] = "<stream:stream";
 
@@ -25,6 +30,17 @@ typedef struct sp_build {
     size_t text_len, text_cap;
 } sp_build;
 
+enum sp_tag_kind {
+    SP_TAG_NONE,
+    SP_TAG_UNKNOWN,
+    SP_TAG_ELEMENT,
+    SP_TAG_DECL,
+    SP_TAG_COMMENT,
+    SP_TAG_CDATA,
+    SP_TAG_PI,
+    SP_TAG_BANG
+};
+
 struct sp_parser {
     XML_Parser xp;
     sp_event_fn cb;
@@ -38,13 +54,30 @@ struct sp_parser {
     unsigned char feed_buf[SP_FEED_BUF];
     size_t feed_len;
     size_t tag_bytes; /* raw bytes in the current markup construct */
+    size_t tag_bang_len;
+    char tag_bang[7]; /* bytes after "<!" while classifying the construct */
     char tag_quote;   /* quote character inside that construct, if any */
+    int tag_kind;
+    int tag_dash_run;
+    int tag_bracket_run;
+    int tag_prev_q;
     char hold[SP_HOLD_MAX];
     size_t hold_len;
     int between;         /* no parser until the next non-whitespace byte */
     int awaiting_header; /* restart markers are ignored until STREAM_OPEN */
     int in_cdata;
 };
+
+/* Clears all raw-markup tracking for a new stream or construct. */
+static void tag_reset(sp_parser *p) {
+    p->tag_bytes = 0;
+    p->tag_bang_len = 0;
+    p->tag_quote = 0;
+    p->tag_kind = SP_TAG_NONE;
+    p->tag_dash_run = 0;
+    p->tag_bracket_run = 0;
+    p->tag_prev_q = 0;
+}
 
 /* Allocates n bytes from the parser arena, rounded up to 8. Reuses the first
  * block with room or adds a new one (at least 4096 bytes). Returns NULL on
@@ -155,7 +188,8 @@ static int add_child(sp_parser *p, sp_build *parent, sp_build *child) {
         size_t cap = parent->kid_cap ? parent->kid_cap * 2 : 4;
         sp_build **kids = arena_alloc(p, cap * sizeof *kids);
         if (!kids) return 0;
-        memcpy(kids, parent->kids, parent->kid_count * sizeof *kids);
+        if (parent->kid_count)
+            memcpy(kids, parent->kids, parent->kid_count * sizeof *kids);
         parent->kids = kids;
         parent->kid_cap = cap;
     }
@@ -192,7 +226,8 @@ static int append_text(sp_parser *p, sp_build *n, const char *s, size_t len) {
         if (cap > SP_MAX_TEXT_BYTES + 1) cap = SP_MAX_TEXT_BYTES + 1;
         char *buf = arena_alloc(p, cap);
         if (!buf) return 0;
-        memcpy(buf, n->text, n->text_len);
+        if (n->text_len)
+            memcpy(buf, n->text, n->text_len);
         n->text = buf;
         n->text_cap = cap;
     }
@@ -503,8 +538,7 @@ static int init_xp(sp_parser *p) {
     p->in_cdata = 0;
     p->depth = 0;
     p->feed_len = 0;
-    p->tag_bytes = 0;
-    p->tag_quote = 0;
+    tag_reset(p);
     return 1;
 }
 
@@ -580,15 +614,21 @@ static void check_parse(sp_parser *p, enum XML_Status status,
  * it; buffered bytes are simply dropped when the parser is already fatal.
  * Expat may defer input from a non-final parse, so flushing at tag ends, at
  * ';' (entity references) and at a full buffer keeps byte-at-a-time feeds
- * equivalent to whole-chunk feeds. Also called before a stream restart. */
-static void flush_feed(sp_parser *p) {
+ * equivalent to whole-chunk feeds. force_reparse disables that deferral while
+ * parsing a tag-end flush, so a completed event is delivered before return;
+ * partial-token flushes keep deferral enabled to avoid quadratic reparsing.
+ * Also called before a stream restart. */
+static void flush_feed(sp_parser *p, int force_reparse) {
     if (!p->feed_len) return;
     if (p->fatal) {
         p->feed_len = 0;
         return;
     }
-    check_parse(p, XML_Parse(p->xp, (const char *)p->feed_buf, (int)p->feed_len, 0),
-                (const char *)p->feed_buf, p->feed_len);
+    if (force_reparse && p->xp)
+        XML_SetReparseDeferralEnabled(p->xp, XML_FALSE);
+    enum XML_Status st = XML_Parse(p->xp, (const char *)p->feed_buf, (int)p->feed_len, 0);
+    check_parse(p, st, (const char *)p->feed_buf, p->feed_len);
+    if (force_reparse && p->xp) XML_SetReparseDeferralEnabled(p->xp, XML_TRUE);
     p->feed_len = 0;
 }
 
@@ -613,17 +653,28 @@ static size_t marker_complete(const char *s, size_t n) {
     return 0;
 }
 
-/* Appends s[0..n) to p->feed_buf, flushing at '>', ';' or a full buffer. Tracks
- * the current markup construct's length and quotes so '>' inside an attribute
- * value does not flush early and an unterminated construct cannot exceed
- * SP_MAX_TEXT_BYTES. Stops if the parser turns fatal or the callback aborts.
- * Performs no restart-marker scanning; s need not be NUL-terminated. */
+/* Appends s[0..n) to p->feed_buf, flushing at '>', ';' or a full buffer.
+ * Tracks the current markup construct so only its true terminator forces a
+ * synchronous reparse: unquoted '>' for tags/declarations, '?>' for PIs,
+ * '-->' for comments and ']]>' for CDATA. Other '>' bytes and partial-token
+ * flushes keep Expat's reparse deferral enabled, preserving its quadratic-work
+ * guard. An unterminated construct cannot exceed SP_MAX_TEXT_BYTES. Stops if
+ * the parser turns fatal or the callback aborts. Performs no restart-marker
+ * scanning; s need not be NUL-terminated. */
 static void feed_raw(sp_parser *p, const unsigned char *s, size_t n) {
+    static const char cdata_prefix[] = "[CDATA[";
     for (size_t i = 0; i < n && !p->fatal && !p->aborted; i++) {
         unsigned char c = s[i];
+        int tag_end = 0;
+        int comment_opened = 0;
         if (c == '<' && !p->tag_bytes) {
             p->tag_bytes = 1;
+            p->tag_bang_len = 0;
             p->tag_quote = 0;
+            p->tag_kind = SP_TAG_UNKNOWN;
+            p->tag_dash_run = 0;
+            p->tag_bracket_run = 0;
+            p->tag_prev_q = 0;
         } else if (p->tag_bytes) {
             /* Expat defers long tags across feeds, so cap raw markup too. */
             if (++p->tag_bytes > SP_MAX_TEXT_BYTES) {
@@ -631,13 +682,73 @@ static void feed_raw(sp_parser *p, const unsigned char *s, size_t n) {
                 check_parse(p, XML_STATUS_OK, (const char *)&c, 1);
                 return;
             }
-            if (p->tag_quote) {
-                if (c == (unsigned char)p->tag_quote) p->tag_quote = 0;
-            } else if (c == '\'' || c == '"') p->tag_quote = (char)c;
-            else if (c == '>') p->tag_bytes = 0;
+            int bang_started = 0;
+            if (p->tag_kind == SP_TAG_UNKNOWN) {
+                if (c == '?') p->tag_kind = SP_TAG_PI;
+                else if (c == '!') {
+                    p->tag_kind = SP_TAG_BANG;
+                    bang_started = 1;
+                } else {
+                    p->tag_kind = SP_TAG_ELEMENT;
+                }
+            }
+            if (p->tag_kind == SP_TAG_BANG && !bang_started) {
+                if (p->tag_bang_len < sizeof p->tag_bang)
+                    p->tag_bang[p->tag_bang_len++] = (char)c;
+                if (p->tag_bang_len == 1 && c == '-') {
+                    /* Still waiting for the second '-' of a comment. */
+                } else if (p->tag_bang_len == 2 &&
+                           p->tag_bang[0] == '-' && p->tag_bang[1] == '-') {
+                    p->tag_kind = SP_TAG_COMMENT;
+                    p->tag_dash_run = 0;
+                    comment_opened = 1;
+                } else if (p->tag_bang_len <= sizeof cdata_prefix - 1 &&
+                           memcmp(p->tag_bang, cdata_prefix, p->tag_bang_len) == 0) {
+                    if (p->tag_bang_len == sizeof cdata_prefix - 1)
+                        p->tag_kind = SP_TAG_CDATA;
+                } else {
+                    p->tag_kind = SP_TAG_DECL;
+                }
+            }
+            switch (p->tag_kind) {
+            case SP_TAG_ELEMENT:
+            case SP_TAG_DECL:
+                if (p->tag_quote) {
+                    if (c == (unsigned char)p->tag_quote) p->tag_quote = 0;
+                } else if (c == '\'' || c == '"') {
+                    p->tag_quote = (char)c;
+                } else if (c == '>') {
+                    tag_end = 1;
+                }
+                break;
+            case SP_TAG_PI:
+                if (c == '>' && p->tag_prev_q) tag_end = 1;
+                p->tag_prev_q = (c == '?');
+                break;
+            case SP_TAG_COMMENT:
+                if (comment_opened) break;
+                if (c == '>' && p->tag_dash_run >= 2) tag_end = 1;
+                else if (c == '-') p->tag_dash_run++;
+                else p->tag_dash_run = 0;
+                break;
+            case SP_TAG_CDATA:
+                if (c == '>' && p->tag_bracket_run >= 2) tag_end = 1;
+                else if (c == ']') p->tag_bracket_run++;
+                else p->tag_bracket_run = 0;
+                break;
+            default:
+                break;
+            }
+            if (tag_end) {
+                p->tag_bytes = 0;
+                p->tag_kind = SP_TAG_NONE;
+            }
         }
         p->feed_buf[p->feed_len++] = c;
-        if (c == '>' || c == ';' || p->feed_len == sizeof p->feed_buf) flush_feed(p);
+        if (tag_end)
+            flush_feed(p, 1);
+        else if (c == '>' || c == ';' || p->feed_len == sizeof p->feed_buf)
+            flush_feed(p, 0);
     }
 }
 
@@ -648,7 +759,7 @@ static void feed_raw(sp_parser *p, const unsigned char *s, size_t n) {
  * initializes a fresh backend and feeds the marker into it; on abort it leaves
  * the parser between streams with no backend, so the next feed starts clean. */
 static void restart_stream(sp_parser *p, const unsigned char *marker, size_t marker_len) {
-    flush_feed(p);
+    flush_feed(p, 1);
     if (p->fatal || p->aborted) return;
     if (p->depth > 0) emit(p, SP_EV_STREAM_REPLACED, NULL);
     XML_ParserFree(p->xp);
@@ -660,8 +771,7 @@ static void restart_stream(sp_parser *p, const unsigned char *marker, size_t mar
         p->awaiting_header = 1;
         p->depth = 0;
         p->feed_len = 0;
-        p->tag_bytes = 0;
-        p->tag_quote = 0;
+        tag_reset(p);
         p->in_cdata = 0;
         return;
     }
