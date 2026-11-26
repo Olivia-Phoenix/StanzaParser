@@ -436,6 +436,41 @@ static void test_callback_abort(void) {
     sp_parser_destroy(p);
 }
 
+static int record_abort_replaced(void *ud, const sp_event *e) {
+    size_t *n = ud;
+    record(NULL, e);
+    (*n)++;
+    return e->kind == SP_EV_STREAM_REPLACED ? 1 : 0;
+}
+
+static void test_callback_abort_on_restart(void) {
+    size_t n = 0;
+    sp_parser *p = sp_parser_create(record_abort_replaced, &n);
+    assert(p);
+    reset_rec();
+    static const char first[] = HDR "<message id='first'><body>one</body></message>";
+    assert(sp_parser_feed(p, (const unsigned char *)first, sizeof first - 1) == SP_FEED_OK);
+    static const char restart[] = H_NO_DECL "<message id='after'><body>two</body></message>";
+    assert(sp_parser_feed(p, (const unsigned char *)restart, sizeof restart - 1) == SP_FEED_OK);
+    static const sp_event_kind want[] = { SP_EV_STREAM_OPEN, SP_EV_STANZA,
+                                          SP_EV_STREAM_REPLACED };
+    expect_kinds(want, sizeof want / sizeof want[0]);
+    assert(n == 3);
+
+    reset_rec();
+    static const char fresh[] = "  \n" HDR
+        "<message id='next'><body>three</body></message></stream:stream>";
+    assert(sp_parser_feed(p, (const unsigned char *)fresh, sizeof fresh - 1) == SP_FEED_OK);
+    static const sp_event_kind want_after[] = { SP_EV_STREAM_OPEN, SP_EV_STANZA,
+                                                SP_EV_STREAM_CLOSE };
+    expect_kinds(want_after, sizeof want_after / sizeof want_after[0]);
+    assert(strcmp(rec[1].local, "message") == 0);
+    assert(rec[1].child_count == 1);
+    assert(strcmp(rec[1].child_text[0], "three") == 0);
+    assert(n == 6);
+    sp_parser_destroy(p);
+}
+
 static void test_full_fsm_flow(void) {
     static const char input[] =
         HDR
@@ -493,6 +528,7 @@ int main(void) {
     test_depth_limit();
     test_text_limit();
     test_callback_abort();
+    test_callback_abort_on_restart();
     test_full_fsm_flow();
     printf("all tests passed\n");
     return 0;

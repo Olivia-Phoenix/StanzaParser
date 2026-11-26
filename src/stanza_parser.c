@@ -481,6 +481,13 @@ static void restart_stream(sp_parser *p, const unsigned char *marker, size_t mar
     p->between = 1;
     p->hold_len = 0;
     p->error = SP_ERR_NONE;
+    if (p->aborted) {
+        p->awaiting_header = 1;
+        p->depth = 0;
+        p->feed_len = 0;
+        p->in_cdata = 0;
+        return;
+    }
     if (!init_xp(p)) return;
     feed_raw(p, marker, marker_len);
 }
