@@ -22,6 +22,8 @@ typedef struct {
 static rec_event rec[64];
 static size_t rec_n;
 
+/* Callback passed to sp_parser_create(): snapshots each event into the
+ * global rec[] and returns 0 so delivery continues. Not thread-safe. */
 static int record(void *ud, const sp_event *e) {
     (void)ud;
     if (rec_n >= sizeof rec / sizeof rec[0]) return 0;
@@ -49,12 +51,15 @@ static int record(void *ud, const sp_event *e) {
     return 0;
 }
 
+/* Clears the recorder before a test, leaving event storage allocated. */
 static void reset_rec(void) { rec_n = 0; }
 
+/* Feeds one NUL-terminated string as a single chunk (length via strlen). */
 static void feed_str(sp_parser *p, const char *s) {
     sp_parser_feed(p, (const unsigned char *)s, strlen(s));
 }
 
+/* Returns 1 if the recorded root has an attribute local=value, else 0. */
 static int has_attr(const rec_event *r, const char *local, const char *value) {
     char want[256];
     snprintf(want, sizeof want, "%s=%s", local, value);
@@ -64,6 +69,7 @@ static int has_attr(const rec_event *r, const char *local, const char *value) {
     return 0;
 }
 
+/* Asserts that exactly n events were recorded and their kinds match want[]. */
 static void expect_kinds(const sp_event_kind *want, size_t n) {
     assert(rec_n == n);
     for (size_t i = 0; i < n; i++) assert(rec[i].kind == want[i]);
@@ -86,6 +92,7 @@ static void expect_kinds(const sp_event_kind *want, size_t n) {
 #define TWO_MESSAGES "<message id='a'><body>one</body></message>" \
                      "<message id='b'><body>two</body></message>"
 
+/* Feeds header, stanza and closing tag as whole chunks or one byte at a time. */
 static void feed_sequence(sp_parser *p, int byte_by_byte) {
     static const char *const parts[] = { HDR, STANZA_XML, "</stream:stream>" };
     for (size_t i = 0; i < sizeof parts / sizeof parts[0]; i++) {
@@ -98,6 +105,8 @@ static void feed_sequence(sp_parser *p, int byte_by_byte) {
     }
 }
 
+/* Creates a parser, feeds the standard sequence with the chosen chunking, then
+ * destroys it. Recorded events remain in rec[] for assertions. */
 static void run_stanza_sequence(int byte_by_byte) {
     sp_parser *p = sp_parser_create(record, NULL);
     assert(p);
@@ -106,6 +115,7 @@ static void run_stanza_sequence(int byte_by_byte) {
     sp_parser_destroy(p);
 }
 
+/* Checks the STREAM_OPEN tree: local name, namespace and attributes. */
 static void test_stream_open_event(void) {
     sp_parser *p = sp_parser_create(record, NULL);
     assert(p);
@@ -121,6 +131,7 @@ static void test_stream_open_event(void) {
     sp_parser_destroy(p);
 }
 
+/* Checks stanza classification, decoded attributes and child text. */
 static void test_stanza_event_and_tree(void) {
     run_stanza_sequence(0);
     const sp_event_kind want[] = { SP_EV_STREAM_OPEN, SP_EV_STANZA, SP_EV_STREAM_CLOSE };
@@ -138,6 +149,7 @@ static void test_stanza_event_and_tree(void) {
     assert(strcmp(r->child_text[0], "Hi & bye") == 0);
 }
 
+/* Whole-chunk and byte-at-a-time feeds must produce identical recordings. */
 static void test_chunk_boundaries(void) {
     run_stanza_sequence(0);
     static rec_event whole[8];
@@ -150,6 +162,7 @@ static void test_chunk_boundaries(void) {
     assert(memcmp(rec, whole, rec_n * sizeof rec[0]) == 0);
 }
 
+/* A CRLF split across two chunks is normalized to one LF in the text. */
 static void test_crlf_split_chunk(void) {
     sp_parser *p = sp_parser_create(record, NULL);
     assert(p);
@@ -167,6 +180,7 @@ static void test_crlf_split_chunk(void) {
     sp_parser_destroy(p);
 }
 
+/* Every non-stanza top-level element is OTHER_TOP with its expanded name. */
 static void test_top_level_kinds(void) {
     sp_parser *p = sp_parser_create(record, NULL);
     assert(p);
@@ -200,6 +214,8 @@ typedef struct {
     size_t n, errors;
 } err_rec;
 
+/* Callback recording event kind/error into err_rec and counting ERROR events;
+ * returns 0 so delivery continues. */
 static int record_error(void *ud, const sp_event *e) {
     err_rec *r = ud;
     if (r->n < sizeof r->kind / sizeof r->kind[0]) {
@@ -211,6 +227,7 @@ static int record_error(void *ud, const sp_event *e) {
     return 0;
 }
 
+/* Feeds HDR + bad, asserting a fatal SP_ERR_RESTRICTED_XML with no later events. */
 static void expect_restricted_xml(const char *bad) {
     err_rec r = { 0 };
     sp_parser *p = sp_parser_create(record_error, &r);
@@ -229,14 +246,23 @@ static void expect_restricted_xml(const char *bad) {
     sp_parser_destroy(p);
 }
 
+/* Comments are forbidden XML. */
 static void test_comment_rejected(void) { expect_restricted_xml("<!--x-->"); }
+/* Processing instructions are forbidden XML. */
 static void test_pi_rejected(void) { expect_restricted_xml("<?foo bar?>"); }
+/* A DOCTYPE declaration is forbidden XML. */
 static void test_doctype_rejected(void) { expect_restricted_xml("<!DOCTYPE stream:stream>"); }
+/* Entity declarations are forbidden XML. */
 static void test_entity_decl_rejected(void) { expect_restricted_xml("<!ENTITY x \"y\">"); }
+/* Entity references are forbidden XML. */
 static void test_entity_ref_rejected(void) { expect_restricted_xml("&x;"); }
+/* A DOCTYPE marker after text is still classified as restricted XML. */
 static void test_buried_doctype_rejected(void) { expect_restricted_xml("abc<!DOCTYPE stream:stream>"); }
+/* An entity declaration marker after text is still classified as restricted XML. */
 static void test_buried_entity_decl_rejected(void) { expect_restricted_xml("abc<!ENTITY x \"y\">"); }
 
+/* Feeds input and asserts FATAL, exactly one ERROR of the wanted kind, and
+ * the expected total event count; later feeds must stay FATAL. */
 static void expect_error(const char *input, sp_error want, size_t total_events) {
     err_rec r = { 0 };
     sp_parser *p = sp_parser_create(record_error, &r);
@@ -252,25 +278,30 @@ static void expect_error(const char *input, sp_error want, size_t total_events) 
     sp_parser_destroy(p);
 }
 
+/* A non-UTF-8 XML declaration is rejected. */
 static void test_non_utf8_decl(void) {
     expect_error("<?xml version='1.0' encoding='ISO-8859-1'?>" HDR,
                  SP_ERR_UNSUPPORTED_ENCODING, 1);
 }
 
+/* Mismatched tags produce SP_ERR_NOT_WELL_FORMED. */
 static void test_malformed_xml(void) {
     expect_error(HDR "<message><body></message>", SP_ERR_NOT_WELL_FORMED, 2);
 }
 
+/* Only a stream-namespaced stream element may open the stream. */
 static void test_invalid_stream_root(void) {
     expect_error("<foo/>", SP_ERR_NOT_WELL_FORMED, 1);
     expect_error("<x:stream xmlns:x='urn:evil'/>", SP_ERR_NOT_WELL_FORMED, 1);
     expect_error("<stream:stream xmlns:stream='urn:evil'/>", SP_ERR_NOT_WELL_FORMED, 1);
 }
 
+/* Non-whitespace text directly inside the stream is rejected. */
 static void test_stream_level_text(void) {
     expect_error(HDR "junk<message/>", SP_ERR_NOT_WELL_FORMED, 2);
 }
 
+/* Whitespace between top-level elements produces no events. */
 static void test_inter_stanza_whitespace(void) {
     sp_parser *p = sp_parser_create(record, NULL);
     assert(p);
@@ -281,6 +312,7 @@ static void test_inter_stanza_whitespace(void) {
     sp_parser_destroy(p);
 }
 
+/* standalone='no' in the XML declaration is tolerated. */
 static void test_standalone_no_is_tolerated(void) {
     sp_parser *p = sp_parser_create(record, NULL);
     assert(p);
@@ -294,6 +326,7 @@ static void test_standalone_no_is_tolerated(void) {
     sp_parser_destroy(p);
 }
 
+/* Classification uses each element's effective namespace, not only its name. */
 static void test_namespace_override_classification(void) {
     sp_parser *p = sp_parser_create(record, NULL);
     assert(p);
@@ -315,6 +348,7 @@ static void test_namespace_override_classification(void) {
     sp_parser_destroy(p);
 }
 
+/* Whitespace inside element text is preserved. */
 static void test_inner_whitespace_retained(void) {
     sp_parser *p = sp_parser_create(record, NULL);
     assert(p);
@@ -327,6 +361,7 @@ static void test_inner_whitespace_retained(void) {
     sp_parser_destroy(p);
 }
 
+/* jabber:server message/presence/iq elements are also stanzas. */
 static void test_server_stanza_classification(void) {
     static const char *const names[] = { "message", "presence", "iq" };
     sp_parser *p = sp_parser_create(record, NULL);
@@ -350,6 +385,8 @@ static void test_server_stanza_classification(void) {
     sp_parser_destroy(p);
 }
 
+/* Feeds a stream, a top-level element, a restarted header and a stanza,
+ * either whole or one byte at a time. */
 static void feed_restart(sp_parser *p, int byte_by_byte, int with_decl) {
     char input[1024];
     const char *header2 = with_decl ? H : H_NO_DECL;
@@ -363,6 +400,7 @@ static void feed_restart(sp_parser *p, int byte_by_byte, int with_decl) {
         sp_parser_feed(p, (const unsigned char *)&input[i], 1);
 }
 
+/* Asserts OPEN, OTHER_TOP, REPLACED, OPEN, STANZA and the restarted text. */
 static void expect_restart_events(void) {
     static const sp_event_kind want[] = { SP_EV_STREAM_OPEN, SP_EV_OTHER_TOP,
                                           SP_EV_STREAM_REPLACED, SP_EV_STREAM_OPEN,
@@ -373,6 +411,7 @@ static void expect_restart_events(void) {
     assert(strcmp(rec[4].child_text[0], "ok") == 0);
 }
 
+/* A restarted header may bring its own XML declaration. */
 static void test_restart_with_declaration(void) {
     sp_parser *p = sp_parser_create(record, NULL);
     assert(p);
@@ -382,6 +421,7 @@ static void test_restart_with_declaration(void) {
     sp_parser_destroy(p);
 }
 
+/* A restarted header need not repeat the XML declaration. */
 static void test_restart_without_declaration(void) {
     sp_parser *p = sp_parser_create(record, NULL);
     assert(p);
@@ -391,6 +431,7 @@ static void test_restart_without_declaration(void) {
     sp_parser_destroy(p);
 }
 
+/* Restart markers split one byte per feed are still recognized. */
 static void test_restart_split_at_every_byte(void) {
     sp_parser *p = sp_parser_create(record, NULL);
     assert(p);
@@ -400,6 +441,7 @@ static void test_restart_split_at_every_byte(void) {
     sp_parser_destroy(p);
 }
 
+/* Restart-like markers inside CDATA decode as text, not stream headers. */
 static void test_cdata_markers_are_text(void) {
     sp_parser *p = sp_parser_create(record, NULL);
     assert(p);
@@ -413,6 +455,7 @@ static void test_cdata_markers_are_text(void) {
     sp_parser_destroy(p);
 }
 
+/* A clean close followed by a header opens a new stream without REPLACED. */
 static void test_clean_close(void) {
     sp_parser *p = sp_parser_create(record, NULL);
     assert(p);
@@ -424,6 +467,7 @@ static void test_clean_close(void) {
     sp_parser_destroy(p);
 }
 
+/* Nesting deeper than SP_MAX_DEPTH hits SP_ERR_RESOURCE_LIMIT. */
 static void test_depth_limit(void) {
     char input[1024];
     char *w = input;
@@ -442,6 +486,7 @@ static void test_depth_limit(void) {
     expect_error(input, SP_ERR_RESOURCE_LIMIT, 2);
 }
 
+/* Text longer than SP_MAX_TEXT_BYTES hits SP_ERR_RESOURCE_LIMIT. */
 static void test_text_limit(void) {
     const size_t prefix = strlen(HDR "<message><body>");
     const size_t n = 1048577;
@@ -455,6 +500,7 @@ static void test_text_limit(void) {
     free(input);
 }
 
+/* Oversized attributes hit SP_ERR_RESOURCE_LIMIT, with or without an early '>'. */
 static void test_attribute_limit(void) {
     static const char root_open[] =
         "<stream:stream xmlns:stream='http://etherx.jabber.org/streams'"
@@ -475,6 +521,7 @@ static void test_attribute_limit(void) {
 
 typedef struct { size_t n; } abort_rec;
 
+/* Forwards to record(), then returns 1 for a stanza to abort that feed. */
 static int record_abort(void *ud, const sp_event *e) {
     abort_rec *r = ud;
     record(NULL, e);
@@ -482,6 +529,7 @@ static int record_abort(void *ud, const sp_event *e) {
     return e->kind == SP_EV_STANZA ? 1 : 0;
 }
 
+/* An aborted feed stops at the stanza; the next feed delivers events again. */
 static void test_callback_abort(void) {
     abort_rec r = { 0 };
     sp_parser *p = sp_parser_create(record_abort, &r);
@@ -503,6 +551,7 @@ static void test_callback_abort(void) {
     sp_parser_destroy(p);
 }
 
+/* Forwards to record(), then returns 1 for SP_EV_STREAM_REPLACED. */
 static int record_abort_replaced(void *ud, const sp_event *e) {
     size_t *n = ud;
     record(NULL, e);
@@ -510,6 +559,7 @@ static int record_abort_replaced(void *ud, const sp_event *e) {
     return e->kind == SP_EV_STREAM_REPLACED ? 1 : 0;
 }
 
+/* Aborting on REPLACED leaves the parser between streams for a clean restart. */
 static void test_callback_abort_on_restart(void) {
     size_t n = 0;
     sp_parser *p = sp_parser_create(record_abort_replaced, &n);
@@ -538,6 +588,7 @@ static void test_callback_abort_on_restart(void) {
     sp_parser_destroy(p);
 }
 
+/* End-to-end multi-restart flow: features, SASL, bind and stanza events. */
 static void test_full_fsm_flow(void) {
     static const char input[] =
         HDR
@@ -569,6 +620,7 @@ static void test_full_fsm_flow(void) {
     sp_parser_destroy(p);
 }
 
+/* Runs every test; prints a line and returns 0 when all assertions pass. */
 int main(void) {
     test_stream_open_event();
     test_stanza_event_and_tree();

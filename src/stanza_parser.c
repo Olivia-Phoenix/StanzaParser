@@ -46,6 +46,10 @@ struct sp_parser {
     int in_cdata;
 };
 
+/* Allocates n bytes from the parser arena, rounded up to 8. Reuses the first
+ * block with room or adds a new one (at least 4096 bytes). Returns NULL on
+ * allocation failure, which callers map to SP_ERR_RESOURCE_LIMIT. Memory is
+ * not zeroed and stays valid until arena_reset() or arena_free(). */
 static void *arena_alloc(sp_parser *p, size_t n) {
     n = (n + 7u) & ~(size_t)7u;
     for (sp_arena_block *b = p->arena; b; b = b->next) {
@@ -65,10 +69,14 @@ static void *arena_alloc(sp_parser *p, size_t n) {
     return b->data;
 }
 
+/* Empties every arena block without freeing it, invalidating all pointers
+ * previously returned by arena_alloc(). Called after each callback and when
+ * a partially built tree is abandoned. */
 static void arena_reset(sp_parser *p) {
     for (sp_arena_block *b = p->arena; b; b = b->next) b->used = 0;
 }
 
+/* Frees every arena block and sets p->arena to NULL; only used by destroy. */
 static void arena_free(sp_parser *p) {
     sp_arena_block *b = p->arena;
     while (b) {
@@ -79,6 +87,8 @@ static void arena_free(sp_parser *p) {
     p->arena = NULL;
 }
 
+/* Copies n bytes from s into the arena and NUL-terminates the copy. s must
+ * have n readable bytes. Returns the arena pointer, or NULL if out of memory. */
 static const char *dup_str(sp_parser *p, const char *s, size_t n) {
     char *d = arena_alloc(p, n + 1);
     if (!d) return NULL;
@@ -87,7 +97,10 @@ static const char *dup_str(sp_parser *p, const char *s, size_t n) {
     return d;
 }
 
-/* Expat expanded names are "ns\xFFlocal" or just "local" without a namespace. */
+/* Expat expanded names are "ns\xFFlocal" or just "local" without a namespace.
+ * Splits name at that separator, writing the URI length to *ns_len and
+ * returning a pointer to the local part. The return value aliases name; it is
+ * not arena-owned. name must be NUL-terminated and ns_len must be non-NULL. */
 static const char *split_name(const char *name, size_t *ns_len) {
     const char *sep = memchr(name, SP_NS_SEP, strlen(name));
     if (!sep) {
@@ -98,6 +111,10 @@ static const char *split_name(const char *name, size_t *ns_len) {
     return sep + 1;
 }
 
+/* Builds an arena-owned sp_build from an Expat start-element callback. name is
+ * an expanded name; atts is a NULL-terminated sequence of name/value pairs.
+ * All names and values are copied, text starts as "", and no parent link is
+ * made. Returns NULL if any allocation fails (caller resets the arena). */
 static sp_build *new_node(sp_parser *p, const XML_Char *name, const XML_Char **atts) {
     sp_build *n = arena_alloc(p, sizeof *n);
     if (!n) return NULL;
@@ -130,6 +147,9 @@ static sp_build *new_node(sp_parser *p, const XML_Char *name, const XML_Char **a
     return n;
 }
 
+/* Appends child to parent's growable kids array in the arena, doubling its
+ * capacity from 4 as needed. Both nodes must be arena-owned and outlive this
+ * call. Returns 1 on success, 0 if arena_alloc() fails. */
 static int add_child(sp_parser *p, sp_build *parent, sp_build *child) {
     if (parent->kid_count == parent->kid_cap) {
         size_t cap = parent->kid_cap ? parent->kid_cap * 2 : 4;
@@ -143,6 +163,9 @@ static int add_child(sp_parser *p, sp_build *parent, sp_build *child) {
     return 1;
 }
 
+/* Freezes n's attached children into an arena-owned sp_node array and sets
+ * child_count/children, so n->node can be emitted. Returns 1 on success
+ * (including when there are no children), 0 if out of memory. */
 static int finish_children(sp_parser *p, sp_build *n) {
     if (n->kid_count == 0) return 1;
     sp_node *children = arena_alloc(p, n->kid_count * sizeof *children);
@@ -153,6 +176,10 @@ static int finish_children(sp_parser *p, sp_build *n) {
     return 1;
 }
 
+/* Appends up to SP_MAX_TEXT_BYTES - n->text_len bytes of s to n's text, growing
+ * its buffer geometrically and keeping it NUL-terminated. s must have len
+ * readable bytes. Excess bytes are silently dropped; callers check the cap
+ * first. Returns 1 on success, 0 if out of memory. */
 static int append_text(sp_parser *p, sp_build *n, const char *s, size_t len) {
     size_t room = SP_MAX_TEXT_BYTES - n->text_len;
     if (len > room) len = room;
@@ -176,6 +203,9 @@ static int append_text(sp_parser *p, sp_build *n, const char *s, size_t len) {
     return 1;
 }
 
+/* Delivers one non-error event (root may be NULL) to cb synchronously with
+ * userdata, then resets the arena, invalidating root. A nonzero callback
+ * result sets p->aborted, which stops delivery for the current feed. */
 static void emit(sp_parser *p, sp_event_kind kind, const sp_node *root) {
     sp_event ev = { kind, root, SP_ERR_NONE };
     int rc = p->cb ? p->cb(p->userdata, &ev) : 0;
@@ -183,12 +213,18 @@ static void emit(sp_parser *p, sp_event_kind kind, const sp_node *root) {
     if (rc) p->aborted = 1;
 }
 
+/* Delivers a final SP_EV_ERROR carrying p->error and a NULL root, then resets
+ * the arena. The callback result is ignored; callers then make the parser
+ * fatal. Safe to call when cb is NULL. */
 static void emit_error(sp_parser *p) {
     sp_event ev = { SP_EV_ERROR, NULL, p->error };
     if (p->cb) p->cb(p->userdata, &ev);
     arena_reset(p);
 }
 
+/* Shared Expat-handler body for forbidden XML constructs. ud must be the
+ * sp_parser passed to XML_SetUserData. Sets SP_ERR_RESTRICTED_XML and stops
+ * parsing; later handlers become no-ops because the error is already set. */
 static void reject_restricted(void *ud) {
     sp_parser *p = ud;
     if (p->fatal || p->aborted || p->error != SP_ERR_NONE) return;
@@ -196,6 +232,8 @@ static void reject_restricted(void *ud) {
     XML_StopParser(p->xp, XML_FALSE);
 }
 
+/* Returns 1 iff encoding is "UTF-8" (case-insensitive, exactly five chars);
+ * NULL or any other value returns 0. encoding need not be arena-owned. */
 static int is_utf8(const XML_Char *encoding) {
     static const char want[] = "UTF-8";
     if (!encoding || strlen(encoding) != sizeof want - 1) return 0;
@@ -207,6 +245,9 @@ static int is_utf8(const XML_Char *encoding) {
     return encoding[sizeof want - 1] == '\0';
 }
 
+/* Expat XML-declaration handler. version and standalone are ignored (in
+ * particular standalone='no' is tolerated). A declared encoding other than
+ * UTF-8 sets SP_ERR_UNSUPPORTED_ENCODING and stops parsing. ud is the parser. */
 static void on_xml_decl(void *ud, const XML_Char *version,
                         const XML_Char *encoding, int standalone) {
     (void)version;
@@ -219,17 +260,20 @@ static void on_xml_decl(void *ud, const XML_Char *version,
     }
 }
 
+/* Expat comment handler: rejects any comment via reject_restricted(). */
 static void on_comment(void *ud, const XML_Char *s) {
     (void)s;
     reject_restricted(ud);
 }
 
+/* Expat processing-instruction handler: rejects any PI via reject_restricted(). */
 static void on_pi(void *ud, const XML_Char *target, const XML_Char *data) {
     (void)target;
     (void)data;
     reject_restricted(ud);
 }
 
+/* Expat DOCTYPE handler: rejects any DTD via reject_restricted(). */
 static void on_doctype(void *ud, const XML_Char *name, const XML_Char *sysid,
                        const XML_Char *pubid, int has_internal_subset) {
     (void)name;
@@ -239,6 +283,8 @@ static void on_doctype(void *ud, const XML_Char *name, const XML_Char *sysid,
     reject_restricted(ud);
 }
 
+/* Expat entity-declaration handler: rejects any declaration via
+ * reject_restricted(); all declaration arguments are ignored. */
 static void on_entity_decl(void *ud, const XML_Char *name, int is_parameter_entity,
                            const XML_Char *value, int value_length, const XML_Char *base,
                            const XML_Char *system_id, const XML_Char *public_id,
@@ -254,6 +300,7 @@ static void on_entity_decl(void *ud, const XML_Char *name, int is_parameter_enti
     reject_restricted(ud);
 }
 
+/* Expat unparsed-entity-declaration handler: rejects it via reject_restricted(). */
 static void on_unparsed_entity_decl(void *ud, const XML_Char *name, const XML_Char *base,
                                     const XML_Char *system_id, const XML_Char *public_id,
                                     const XML_Char *notation_name) {
@@ -265,6 +312,9 @@ static void on_unparsed_entity_decl(void *ud, const XML_Char *name, const XML_Ch
     reject_restricted(ud);
 }
 
+/* Expat external-entity-reference handler. Unlike the other handlers it
+ * receives the XML_Parser instead of userdata, so it recovers the parser with
+ * XML_GetUserData(). Rejects the reference and returns 0 to block expansion. */
 static int on_external_entity_ref(XML_Parser xp, const XML_Char *context,
                                   const XML_Char *base, const XML_Char *system_id,
                                   const XML_Char *public_id) {
@@ -276,12 +326,20 @@ static int on_external_entity_ref(XML_Parser xp, const XML_Char *context,
     return 0;
 }
 
+/* Expat skipped-entity handler: rejects any skipped entity via
+ * reject_restricted(). */
 static void on_skipped_entity(void *ud, const XML_Char *name, int is_parameter_entity) {
     (void)name;
     (void)is_parameter_entity;
     reject_restricted(ud);
 }
 
+/* Expat start-element handler. ud is the parser, name the expanded element
+ * name, and atts Expat's NULL-terminated name/value pair array. Enforces the
+ * depth, stream-root and name/attribute byte caps, then builds the node:
+ * depth 1 emits SP_EV_STREAM_OPEN without pushing a frame, depth 2 becomes the
+ * current top-level frame, and deeper frames attach to their parent. Failures
+ * set an error and stop Expat; allocation failures also reset the arena. */
 static void on_start(void *ud, const XML_Char *name, const XML_Char **atts) {
     sp_parser *p = ud;
     if (p->fatal || p->aborted || p->error != SP_ERR_NONE) return;
@@ -335,12 +393,20 @@ static void on_start(void *ud, const XML_Char *name, const XML_Char **atts) {
     p->stack[p->depth] = n;
 }
 
+/* Returns 1 if n is message, presence or iq in the jabber:client or
+ * jabber:server namespace, otherwise 0. Called only for completed depth-2
+ * elements; n->ns and n->local must be NUL-terminated. */
 static int is_stanza(const sp_node *n) {
     return (strcmp(n->ns, "jabber:client") == 0 || strcmp(n->ns, "jabber:server") == 0) &&
            (strcmp(n->local, "message") == 0 || strcmp(n->local, "presence") == 0 ||
             strcmp(n->local, "iq") == 0);
 }
 
+/* Expat end-element handler; name is ignored. Depth 1 emits STREAM_CLOSE;
+ * depth 2 materializes children, emits STANZA or OTHER_TOP and pops the frame;
+ * greater depths only pop, since children were attached at start-element time.
+ * A child-array allocation failure sets SP_ERR_RESOURCE_LIMIT and resets the
+ * arena. */
 static void on_end(void *ud, const XML_Char *name) {
     (void)name;
     sp_parser *p = ud;
@@ -366,6 +432,10 @@ static void on_end(void *ud, const XML_Char *name) {
 
 static int xml_space(unsigned char c);
 
+/* Expat character-data handler for s[0..len). At stream level any non-whitespace
+ * byte is SP_ERR_NOT_WELL_FORMED; inside an element the text is appended to the
+ * current node, with overflow reported as SP_ERR_RESOURCE_LIMIT. Text outside
+ * any node frame is ignored. */
 static void on_text(void *ud, const XML_Char *s, int len) {
     sp_parser *p = ud;
     if (p->fatal || p->aborted || p->error != SP_ERR_NONE) return;
@@ -392,10 +462,19 @@ static void on_text(void *ud, const XML_Char *s, int len) {
     }
 }
 
+/* Expat CDATA start handler: mark the range so restart markers written as
+ * CDATA text are not mistaken for a new stream header. ud is the parser. */
 static void on_start_cdata(void *ud) { ((sp_parser *)ud)->in_cdata = 1; }
+/* Expat CDATA end handler: resume restart-marker scanning. */
 static void on_end_cdata(void *ud) { ((sp_parser *)ud)->in_cdata = 0; }
 
-/* Every parser, including restart parsers, gets the same handler set. */
+/* Creates a fresh Expat namespace parser (separator 0xFF, fixed UTF-8) for the
+ * next stream and wires every handler above to p. Every parser, including
+ * restart parsers, gets the same handler set. Also resets per-stream state:
+ * between/awaiting_header/in_cdata, depth, feed buffer and tag tracking.
+ * Returns 1 on success. If Expat cannot be created, sets SP_ERR_RESOURCE_LIMIT
+ * and the fatal flag, emits SP_EV_ERROR and returns 0. The caller must release
+ * any previous p->xp first, and must not feed bytes until this succeeds. */
 static int init_xp(sp_parser *p) {
     p->xp = XML_ParserCreateNS("UTF-8", SP_NS_SEP);
     if (!p->xp) {
@@ -429,6 +508,9 @@ static int init_xp(sp_parser *p) {
     return 1;
 }
 
+/* Public API: full contract in stanza_parser.h. Allocates the parser and
+ * stores cb/userdata; the Expat backend is created on the first non-whitespace
+ * byte fed. */
 sp_parser *sp_parser_create(sp_event_fn cb, void *userdata) {
     sp_parser *p = calloc(1, sizeof *p);
     if (!p) return NULL;
@@ -439,6 +521,8 @@ sp_parser *sp_parser_create(sp_event_fn cb, void *userdata) {
     return p;
 }
 
+/* Public API: full contract in stanza_parser.h. NULL-safe; frees the Expat
+ * backend, all arena blocks and the parser itself without callbacks. */
 void sp_parser_destroy(sp_parser *p) {
     if (!p) return;
     if (p->xp) XML_ParserFree(p->xp);
@@ -446,8 +530,11 @@ void sp_parser_destroy(sp_parser *p) {
     free(p);
 }
 
-/* Expat rejects a DTD declaration after the root element before invoking the
-   declaration handlers, so find those markers anywhere in the failing chunk. */
+/* Scans raw bytes s[0..len) for "<!DOCTYPE" or "<!ENTITY" and returns 1 if
+ * either appears, else 0; s need not be NUL-terminated. Expat rejects a DTD
+ * after the root element before invoking the declaration handlers, so these
+ * markers are used to classify such errors as SP_ERR_RESTRICTED_XML. They are
+ * matched even inside ordinary text or CDATA. */
 static int restricted_decl(const char *s, size_t len) {
     static const char *const marks[] = { "<!DOCTYPE", "<!ENTITY" };
     static const size_t mark_len[] = { 9, 8 };
@@ -459,6 +546,14 @@ static int restricted_decl(const char *s, size_t len) {
     return 0;
 }
 
+/* Interprets the result of parsing chunk[0..len). Expat errors are classified
+ * as SP_ERR_RESTRICTED_XML for undefined entities or syntax/invalid-token
+ * errors containing DTD markers, otherwise SP_ERR_NOT_WELL_FORMED. An error
+ * already set by a handler is reported, with DTD markers upgrading
+ * SP_ERR_NOT_WELL_FORMED to SP_ERR_RESTRICTED_XML. Once an error is set,
+ * emits SP_EV_ERROR, frees p->xp, marks the parser fatal and clears held bytes.
+ * chunk need not be NUL-terminated; p->xp must be the parser that produced
+ * status. */
 static void check_parse(sp_parser *p, enum XML_Status status,
                         const char *chunk, size_t len) {
     if (status == XML_STATUS_ERROR && p->error == SP_ERR_NONE && !p->aborted) {
@@ -481,9 +576,11 @@ static void check_parse(sp_parser *p, enum XML_Status status,
     p->hold_len = 0;
 }
 
-/* Expat may defer input from a non-final parse until the next call; flushing
-   at tag ends keeps byte-at-a-time feeds equivalent to whole-chunk feeds.
-   Entity references end at ';' and are flushed there for the same reason. */
+/* Parses the accumulated p->feed_buf as a non-final Expat chunk, then empties
+ * it; buffered bytes are simply dropped when the parser is already fatal.
+ * Expat may defer input from a non-final parse, so flushing at tag ends, at
+ * ';' (entity references) and at a full buffer keeps byte-at-a-time feeds
+ * equivalent to whole-chunk feeds. Also called before a stream restart. */
 static void flush_feed(sp_parser *p) {
     if (!p->feed_len) return;
     if (p->fatal) {
@@ -495,22 +592,32 @@ static void flush_feed(sp_parser *p) {
     p->feed_len = 0;
 }
 
+/* Returns 1 for the four XML whitespace bytes (space, tab, CR, LF), else 0. */
 static int xml_space(unsigned char c) {
     return c == ' ' || c == '\t' || c == '\r' || c == '\n';
 }
 
+/* Returns 1 iff n > 0 and s[0..n) is a prefix of "<?xml" or "<stream:stream";
+ * prefixes longer than a marker do not match. s need not be NUL-terminated. */
 static int marker_match(const char *s, size_t n) {
     return n > 0 && s[0] == '<' &&
            ((n <= sizeof sp_decl_mark - 1 && memcmp(s, sp_decl_mark, n) == 0) ||
             (n <= sizeof sp_stream_mark - 1 && memcmp(s, sp_stream_mark, n) == 0));
 }
 
+/* Returns the length of the restart marker if s[0..n) is exactly "<?xml" or
+ * "<stream:stream", otherwise 0. s need not be NUL-terminated. */
 static size_t marker_complete(const char *s, size_t n) {
     if (n == sizeof sp_decl_mark - 1 && memcmp(s, sp_decl_mark, n) == 0) return n;
     if (n == sizeof sp_stream_mark - 1 && memcmp(s, sp_stream_mark, n) == 0) return n;
     return 0;
 }
 
+/* Appends s[0..n) to p->feed_buf, flushing at '>', ';' or a full buffer. Tracks
+ * the current markup construct's length and quotes so '>' inside an attribute
+ * value does not flush early and an unterminated construct cannot exceed
+ * SP_MAX_TEXT_BYTES. Stops if the parser turns fatal or the callback aborts.
+ * Performs no restart-marker scanning; s need not be NUL-terminated. */
 static void feed_raw(sp_parser *p, const unsigned char *s, size_t n) {
     for (size_t i = 0; i < n && !p->fatal && !p->aborted; i++) {
         unsigned char c = s[i];
@@ -534,6 +641,12 @@ static void feed_raw(sp_parser *p, const unsigned char *s, size_t n) {
     }
 }
 
+/* Handles a detected stream restart. marker[0..marker_len) must be a complete
+ * marker returned by marker_complete(). Flushes pending bytes, emits
+ * SP_EV_STREAM_REPLACED when a stream is open, frees the old Expat parser,
+ * clears held bytes and error, and sets between=1. Unless the callback aborted,
+ * initializes a fresh backend and feeds the marker into it; on abort it leaves
+ * the parser between streams with no backend, so the next feed starts clean. */
 static void restart_stream(sp_parser *p, const unsigned char *marker, size_t marker_len) {
     flush_feed(p);
     if (p->fatal || p->aborted) return;
@@ -556,6 +669,12 @@ static void restart_stream(sp_parser *p, const unsigned char *marker, size_t mar
     feed_raw(p, marker, marker_len);
 }
 
+/* Public API: full contract in stanza_parser.h. Clears the per-feed abort flag,
+ * creates the backend lazily after inter-stream whitespace, accumulates
+ * possible restart markers in p->hold while scanning is allowed (disabled in
+ * CDATA, before the first header and deeper than the stream), and sends all
+ * other bytes through feed_raw(). Stops on fatal or abort; only fatal maps to
+ * SP_FEED_FATAL. */
 sp_feed_result sp_parser_feed(sp_parser *p, const unsigned char *data, size_t len) {
     if (!p || p->fatal) return SP_FEED_FATAL;
     p->aborted = 0;
