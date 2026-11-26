@@ -5,8 +5,6 @@
 #include <string.h>
 
 #define SP_NS_SEP '\xFF'
-#define SP_MAX_DEPTH 64
-#define SP_MAX_TEXT_BYTES 1048576
 #define SP_FEED_BUF 8192
 #define SP_HOLD_MAX 16
 
@@ -33,6 +31,7 @@ struct sp_parser {
     void *userdata;
     int depth;
     int fatal;
+    int aborted;
     sp_error error;
     sp_arena_block *arena;
     sp_build *stack[SP_MAX_DEPTH + 1];
@@ -177,8 +176,9 @@ static int append_text(sp_parser *p, sp_build *n, const char *s, size_t len) {
 
 static void emit(sp_parser *p, sp_event_kind kind, const sp_node *root) {
     sp_event ev = { kind, root, SP_ERR_NONE };
-    if (p->cb) p->cb(p->userdata, &ev);
+    int rc = p->cb ? p->cb(p->userdata, &ev) : 0;
     arena_reset(p);
+    if (rc) p->aborted = 1;
 }
 
 static void emit_error(sp_parser *p) {
@@ -189,7 +189,7 @@ static void emit_error(sp_parser *p) {
 
 static void reject_restricted(void *ud) {
     sp_parser *p = ud;
-    if (p->fatal || p->error != SP_ERR_NONE) return;
+    if (p->fatal || p->aborted || p->error != SP_ERR_NONE) return;
     p->error = SP_ERR_RESTRICTED_XML;
     XML_StopParser(p->xp, XML_FALSE);
 }
@@ -209,6 +209,7 @@ static void on_xml_decl(void *ud, const XML_Char *version,
     (void)version;
     (void)standalone;
     sp_parser *p = ud;
+    if (p->aborted) return;
     if (encoding && !is_utf8(encoding)) {
         p->error = SP_ERR_UNSUPPORTED_ENCODING;
         XML_StopParser(p->xp, XML_FALSE);
@@ -280,10 +281,11 @@ static void on_skipped_entity(void *ud, const XML_Char *name, int is_parameter_e
 
 static void on_start(void *ud, const XML_Char *name, const XML_Char **atts) {
     sp_parser *p = ud;
-    if (p->fatal) return;
+    if (p->fatal || p->aborted) return;
     p->depth++;
     if (p->depth > SP_MAX_DEPTH) {
-        p->fatal = 1;
+        if (p->error == SP_ERR_NONE) p->error = SP_ERR_RESOURCE_LIMIT;
+        XML_StopParser(p->xp, XML_FALSE);
         return;
     }
 
@@ -315,7 +317,7 @@ static int is_stanza(const sp_node *n) {
 static void on_end(void *ud, const XML_Char *name) {
     (void)name;
     sp_parser *p = ud;
-    if (p->fatal) return;
+    if (p->fatal || p->aborted) return;
     if (p->depth == 1) {
         p->depth = 0;
         emit(p, SP_EV_STREAM_CLOSE, NULL);
@@ -336,8 +338,14 @@ static void on_end(void *ud, const XML_Char *name) {
 
 static void on_text(void *ud, const XML_Char *s, int len) {
     sp_parser *p = ud;
-    if (p->fatal || p->depth < 2) return;
-    if (!append_text(p, p->stack[p->depth], s, (size_t)len)) {
+    if (p->fatal || p->aborted || p->depth < 2) return;
+    sp_build *n = p->stack[p->depth];
+    if (n->text_len + (size_t)len > SP_MAX_TEXT_BYTES) {
+        if (p->error == SP_ERR_NONE) p->error = SP_ERR_RESOURCE_LIMIT;
+        XML_StopParser(p->xp, XML_FALSE);
+        return;
+    }
+    if (!append_text(p, n, s, (size_t)len)) {
         p->fatal = 1;
         arena_reset(p);
     }
@@ -410,7 +418,7 @@ static int restricted_decl(const char *s, size_t len) {
 
 static void check_parse(sp_parser *p, enum XML_Status status,
                         const char *chunk, size_t len) {
-    if (status == XML_STATUS_ERROR && p->error == SP_ERR_NONE) {
+    if (status == XML_STATUS_ERROR && p->error == SP_ERR_NONE && !p->aborted) {
         enum XML_Error code = XML_GetErrorCode(p->xp);
         if (code == XML_ERROR_UNDEFINED_ENTITY ||
             ((code == XML_ERROR_SYNTAX || code == XML_ERROR_INVALID_TOKEN) &&
@@ -458,7 +466,7 @@ static size_t marker_complete(const char *s, size_t n) {
 }
 
 static void feed_raw(sp_parser *p, const unsigned char *s, size_t n) {
-    for (size_t i = 0; i < n && !p->fatal; i++) {
+    for (size_t i = 0; i < n && !p->fatal && !p->aborted; i++) {
         p->feed_buf[p->feed_len++] = s[i];
         if (s[i] == '>' || s[i] == ';' || p->feed_len == sizeof p->feed_buf) flush_feed(p);
     }
@@ -466,7 +474,7 @@ static void feed_raw(sp_parser *p, const unsigned char *s, size_t n) {
 
 static void restart_stream(sp_parser *p, const unsigned char *marker, size_t marker_len) {
     flush_feed(p);
-    if (p->fatal) return;
+    if (p->fatal || p->aborted) return;
     if (p->depth > 0) emit(p, SP_EV_STREAM_REPLACED, NULL);
     XML_ParserFree(p->xp);
     p->xp = NULL;
@@ -479,8 +487,8 @@ static void restart_stream(sp_parser *p, const unsigned char *marker, size_t mar
 
 sp_feed_result sp_parser_feed(sp_parser *p, const unsigned char *data, size_t len) {
     if (!p || p->fatal) return SP_FEED_FATAL;
-    for (size_t i = 0; i < len; i++) {
-        if (p->fatal) break;
+    p->aborted = 0;
+    for (size_t i = 0; i < len && !p->fatal && !p->aborted; i++) {
         unsigned char c = data[i];
         if (p->between) {
             if (xml_space(c)) continue;
@@ -491,7 +499,7 @@ sp_feed_result sp_parser_feed(sp_parser *p, const unsigned char *data, size_t le
             if (!scan) {
                 feed_raw(p, (const unsigned char *)p->hold, p->hold_len);
                 p->hold_len = 0;
-                if (p->fatal) break;
+                if (p->fatal || p->aborted) break;
             } else {
                 char next[SP_HOLD_MAX + 1];
                 memcpy(next, p->hold, p->hold_len);
@@ -509,7 +517,7 @@ sp_feed_result sp_parser_feed(sp_parser *p, const unsigned char *data, size_t le
                 }
                 feed_raw(p, (const unsigned char *)p->hold, p->hold_len);
                 p->hold_len = 0;
-                if (p->fatal) break;
+                if (p->fatal || p->aborted) break;
             }
         }
         if (scan && c == '<') {

@@ -3,6 +3,9 @@
 
 #include <stddef.h>
 
+#define SP_MAX_DEPTH 64
+#define SP_MAX_TEXT_BYTES 1048576
+
 #ifdef __cplusplus
 extern "C" {
 #endif

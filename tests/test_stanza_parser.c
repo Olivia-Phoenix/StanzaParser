@@ -2,6 +2,7 @@
 
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define REC_MAX_ATTRS 8
@@ -82,6 +83,8 @@ static void expect_kinds(const sp_event_kind *want, size_t n) {
                   " xmlns='jabber:client' version='1.0'>"
 #define TLS_PROCEED "<proceed xmlns='urn:ietf:params:xml:ns:xmpp-tls'/>"
 #define AFTER_MESSAGE "<message id='after'><body>ok</body></message>"
+#define TWO_MESSAGES "<message id='a'><body>one</body></message>" \
+                     "<message id='b'><body>two</body></message>"
 
 static void feed_sequence(sp_parser *p, int byte_by_byte) {
     static const char *const parts[] = { HDR, STANZA_XML, "</stream:stream>" };
@@ -372,6 +375,98 @@ static void test_clean_close(void) {
     sp_parser_destroy(p);
 }
 
+static void test_depth_limit(void) {
+    char input[1024];
+    char *w = input;
+    memcpy(w, HDR, sizeof HDR - 1);
+    w += sizeof HDR - 1;
+    for (int i = 0; i < 65; i++) {
+        memcpy(w, "<x>", 3);
+        w += 3;
+    }
+    for (int i = 0; i < 65; i++) {
+        memcpy(w, "</x>", 4);
+        w += 4;
+    }
+    memcpy(w, "</stream:stream>", 16);
+    w[16] = '\0';
+    expect_error(input, SP_ERR_RESOURCE_LIMIT);
+}
+
+static void test_text_limit(void) {
+    const size_t prefix = strlen(HDR "<message><body>");
+    const size_t n = 1048577;
+    const size_t suffix = strlen("</body></message>");
+    char *input = malloc(prefix + n + suffix + 1);
+    assert(input);
+    memcpy(input, HDR "<message><body>", prefix);
+    memset(input + prefix, 'a', n);
+    memcpy(input + prefix + n, "</body></message>", suffix + 1);
+    expect_error(input, SP_ERR_RESOURCE_LIMIT);
+    free(input);
+}
+
+typedef struct { size_t n; } abort_rec;
+
+static int record_abort(void *ud, const sp_event *e) {
+    abort_rec *r = ud;
+    record(NULL, e);
+    r->n++;
+    return e->kind == SP_EV_STANZA ? 1 : 0;
+}
+
+static void test_callback_abort(void) {
+    abort_rec r = { 0 };
+    sp_parser *p = sp_parser_create(record_abort, &r);
+    assert(p);
+    reset_rec();
+    assert(sp_parser_feed(p, (const unsigned char *)HDR TWO_MESSAGES,
+                          strlen(HDR TWO_MESSAGES)) == SP_FEED_OK);
+    static const sp_event_kind want[] = { SP_EV_STREAM_OPEN, SP_EV_STANZA };
+    expect_kinds(want, sizeof want / sizeof want[0]);
+    assert(r.n == 2);
+
+    reset_rec();
+    static const char third[] = "<message id='c'><body>three</body></message>";
+    assert(sp_parser_feed(p, (const unsigned char *)third, sizeof third - 1) == SP_FEED_OK);
+    static const sp_event_kind want_after[] = { SP_EV_STANZA };
+    expect_kinds(want_after, sizeof want_after / sizeof want_after[0]);
+    assert(r.n == 3);
+    assert(strcmp(rec[0].child_text[0], "three") == 0);
+    sp_parser_destroy(p);
+}
+
+static void test_full_fsm_flow(void) {
+    static const char input[] =
+        HDR
+        "<stream:features><starttls xmlns='urn:ietf:params:xml:ns:xmpp-tls'/></stream:features>"
+        "<starttls xmlns='urn:ietf:params:xml:ns:xmpp-tls'/>"
+        H
+        "<auth xmlns='urn:ietf:params:xml:ns:xmpp-sasl' mechanism='PLAIN'>AGp1bGlldABwYXNz</auth>"
+        "<success xmlns='urn:ietf:params:xml:ns:xmpp-sasl'/>"
+        H
+        "<iq type='set' id='bind1'><bind xmlns='urn:ietf:params:xml:ns:xmpp-bind'/></iq>"
+        STANZA_XML
+        "</stream:stream>";
+    sp_parser *p = sp_parser_create(record, NULL);
+    assert(p);
+    reset_rec();
+    feed_str(p, input);
+    static const sp_event_kind want[] = {
+        SP_EV_STREAM_OPEN, SP_EV_OTHER_TOP, SP_EV_OTHER_TOP,
+        SP_EV_STREAM_REPLACED, SP_EV_STREAM_OPEN, SP_EV_OTHER_TOP, SP_EV_OTHER_TOP,
+        SP_EV_STREAM_REPLACED, SP_EV_STREAM_OPEN, SP_EV_STANZA, SP_EV_STANZA,
+        SP_EV_STREAM_CLOSE
+    };
+    expect_kinds(want, sizeof want / sizeof want[0]);
+    assert(strcmp(rec[9].local, "iq") == 0);
+    assert(strcmp(rec[10].local, "message") == 0);
+    assert(rec[10].child_count == 1);
+    assert(strcmp(rec[10].child_local[0], "body") == 0);
+    assert(strcmp(rec[10].child_text[0], "Hi & bye") == 0);
+    sp_parser_destroy(p);
+}
+
 int main(void) {
     test_stream_open_event();
     test_stanza_event_and_tree();
@@ -395,6 +490,10 @@ int main(void) {
     test_restart_split_at_every_byte();
     test_cdata_markers_are_text();
     test_clean_close();
+    test_depth_limit();
+    test_text_limit();
+    test_callback_abort();
+    test_full_fsm_flow();
     printf("all tests passed\n");
     return 0;
 }
