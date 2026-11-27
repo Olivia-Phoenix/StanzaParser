@@ -4,8 +4,12 @@
 #include <stddef.h>
 
 /* Enforced caps: element nesting depth, and bytes for text or a name/attribute set. */
+#ifndef SP_MAX_DEPTH
 #define SP_MAX_DEPTH 64
+#endif
+#ifndef SP_MAX_TEXT_BYTES
 #define SP_MAX_TEXT_BYTES 1048576
+#endif
 
 /*
  * Incremental, callback-driven parser for XMPP XML streams.

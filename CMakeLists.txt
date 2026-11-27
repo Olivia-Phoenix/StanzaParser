@@ -1,16 +1,26 @@
 cmake_minimum_required(VERSION 3.16)
 project(stanzaparser C)
+include(GNUInstallDirs)
 
 set(CMAKE_C_STANDARD 11)
 
 find_package(EXPAT 2.6.0 REQUIRED) # XML_SetReparseDeferralEnabled
 
+set(SP_MAX_DEPTH 64 CACHE STRING "Maximum parser element nesting depth")
+set(SP_MAX_TEXT_BYTES 1048576 CACHE STRING "Maximum parser text/name bytes")
+
 add_library(stanzaparser STATIC src/stanza_parser.c)
 target_include_directories(stanzaparser PUBLIC include)
 target_link_libraries(stanzaparser PUBLIC EXPAT::EXPAT)
+target_compile_definitions(stanzaparser PUBLIC
+    SP_MAX_DEPTH=${SP_MAX_DEPTH}
+    SP_MAX_TEXT_BYTES=${SP_MAX_TEXT_BYTES})
 
 enable_testing()
 
 add_executable(test_stanza_parser tests/test_stanza_parser.c)
 target_link_libraries(test_stanza_parser PRIVATE stanzaparser EXPAT::EXPAT)
 add_test(NAME unit COMMAND test_stanza_parser)
+
+install(TARGETS stanzaparser ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
+install(FILES include/stanza_parser.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
