@@ -687,6 +687,31 @@ static void test_complete_event_without_trailing_input(void) {
     }
 }
 
+/* Total arena bytes for one depth-2 element tree are capped. */
+#define TEST_STANZA_CAP (4u * (size_t)SP_MAX_TEXT_BYTES)
+
+static void test_total_stanza_budget(void) {
+    err_rec r = { 0 };
+    sp_parser *p = sp_parser_create(record_error, &r);
+    size_t i, max = TEST_STANZA_CAP / 16 + 64;
+    assert(p);
+    feed_str(p, HDR);                 /* STREAM_OPEN */
+    feed_str(p, STANZA_XML);          /* normal stanza must pass */
+    assert(r.n == 2 && r.kind[1] == SP_EV_STANZA && r.errors == 0);
+
+    assert(sp_parser_feed(p, (const unsigned char *)"<message>", 9) == SP_FEED_OK);
+    for (i = 0; i < max; i++) {
+        if (sp_parser_feed(p, (const unsigned char *)"<a/>", 4) != SP_FEED_OK)
+            break;
+    }
+    assert(i < max);
+    assert(r.errors == 1);
+    assert(r.kind[r.n - 1] == SP_EV_ERROR);
+    assert(r.error[r.n - 1] == SP_ERR_RESOURCE_LIMIT);
+    assert(sp_parser_feed(p, (const unsigned char *)"<a/>", 4) == SP_FEED_FATAL);
+    sp_parser_destroy(p);
+}
+
 /* Runs every test; prints a line and returns 0 when all assertions pass. */
 int main(void) {
     test_stream_open_event();
@@ -724,6 +749,7 @@ int main(void) {
     test_callback_abort();
     test_callback_abort_on_restart();
     test_full_fsm_flow();
+    test_total_stanza_budget();
     printf("all tests passed\n");
     return 0;
 }

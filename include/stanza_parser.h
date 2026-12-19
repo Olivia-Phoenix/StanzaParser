@@ -3,12 +3,19 @@
 
 #include <stddef.h>
 
-/* Enforced caps: element nesting depth, and bytes for text or a name/attribute set. */
+/*
+ * Enforced caps: element nesting depth, bytes for text or a name/attribute set,
+ * and total arena bytes for the current depth-2 element tree (rounded up to
+ * 8-byte arena allocations; reset between completed top-level elements).
+ */
 #ifndef SP_MAX_DEPTH
 #define SP_MAX_DEPTH 64
 #endif
 #ifndef SP_MAX_TEXT_BYTES
 #define SP_MAX_TEXT_BYTES 1048576
+#endif
+#ifndef SP_MAX_STANZA_BYTES
+#define SP_MAX_STANZA_BYTES (4 * SP_MAX_TEXT_BYTES)
 #endif
 
 /*

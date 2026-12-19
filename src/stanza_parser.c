@@ -50,6 +50,7 @@ struct sp_parser {
     int aborted;
     sp_error error;
     sp_arena_block *arena;
+    size_t stanza_bytes; /* arena bytes allocated in the current depth-2 tree */
     sp_build *stack[SP_MAX_DEPTH + 1];
     unsigned char feed_buf[SP_FEED_BUF];
     size_t feed_len;
@@ -80,15 +81,21 @@ static void tag_reset(sp_parser *p) {
 }
 
 /* Allocates n bytes from the parser arena, rounded up to 8. Reuses the first
- * block with room or adds a new one (at least 4096 bytes). Returns NULL on
- * allocation failure, which callers map to SP_ERR_RESOURCE_LIMIT. Memory is
- * not zeroed and stays valid until arena_reset() or arena_free(). */
+ * block with room or adds a new one (at least 4096 bytes). At depth 2 or
+ * deeper, allocations count toward SP_MAX_STANZA_BYTES for the current
+ * top-level element tree and fail once the budget is exhausted. Returns NULL
+ * on allocation failure or budget exhaustion, which callers map to
+ * SP_ERR_RESOURCE_LIMIT. Memory is not zeroed and stays valid until
+ * arena_reset() or arena_free(). */
 static void *arena_alloc(sp_parser *p, size_t n) {
     n = (n + 7u) & ~(size_t)7u;
+    if (p->depth >= 2 && n > SP_MAX_STANZA_BYTES - p->stanza_bytes)
+        return NULL;
     for (sp_arena_block *b = p->arena; b; b = b->next) {
         if (b->cap - b->used >= n) {
             void *mem = b->data + b->used;
             b->used += n;
+            if (p->depth >= 2) p->stanza_bytes += n;
             return mem;
         }
     }
@@ -99,14 +106,16 @@ static void *arena_alloc(sp_parser *p, size_t n) {
     b->used = n;
     b->cap = cap;
     p->arena = b;
+    if (p->depth >= 2) p->stanza_bytes += n;
     return b->data;
 }
 
 /* Empties every arena block without freeing it, invalidating all pointers
- * previously returned by arena_alloc(). Called after each callback and when
- * a partially built tree is abandoned. */
+ * previously returned by arena_alloc(). Also resets the per-stanza budget.
+ * Called after each callback and when a partially built tree is abandoned. */
 static void arena_reset(sp_parser *p) {
     for (sp_arena_block *b = p->arena; b; b = b->next) b->used = 0;
+    p->stanza_bytes = 0;
 }
 
 /* Frees every arena block and sets p->arena to NULL; only used by destroy. */

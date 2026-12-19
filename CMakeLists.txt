@@ -8,13 +8,16 @@ find_package(EXPAT 2.6.0 REQUIRED) # XML_SetReparseDeferralEnabled
 
 set(SP_MAX_DEPTH 64 CACHE STRING "Maximum parser element nesting depth")
 set(SP_MAX_TEXT_BYTES 1048576 CACHE STRING "Maximum parser text/name bytes")
+math(EXPR SP_MAX_STANZA_DEFAULT "${SP_MAX_TEXT_BYTES} * 4")
+set(SP_MAX_STANZA_BYTES ${SP_MAX_STANZA_DEFAULT} CACHE STRING "Maximum parser arena bytes per stanza")
 
 add_library(stanzaparser STATIC src/stanza_parser.c)
 target_include_directories(stanzaparser PUBLIC include)
 target_link_libraries(stanzaparser PUBLIC EXPAT::EXPAT)
 target_compile_definitions(stanzaparser PUBLIC
     SP_MAX_DEPTH=${SP_MAX_DEPTH}
-    SP_MAX_TEXT_BYTES=${SP_MAX_TEXT_BYTES})
+    SP_MAX_TEXT_BYTES=${SP_MAX_TEXT_BYTES}
+    SP_MAX_STANZA_BYTES=${SP_MAX_STANZA_BYTES})
 
 enable_testing()
 
