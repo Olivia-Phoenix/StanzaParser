@@ -790,8 +790,9 @@ static void restart_stream(sp_parser *p, const unsigned char *marker, size_t mar
 
 /* Public API: full contract in stanza_parser.h. Clears the per-feed abort flag,
  * creates the backend lazily after inter-stream whitespace, accumulates
- * possible restart markers in p->hold while scanning is allowed (disabled in
- * CDATA, before the first header and deeper than the stream), and sends all
+ * possible restart markers in p->hold while scanning is allowed (disabled
+ * inside an open markup construct (`tag_bytes != 0`), in CDATA, before the
+ * first header and deeper than the stream), and sends all
  * other bytes through feed_raw(). Stops on fatal or abort; only fatal maps to
  * SP_FEED_FATAL. */
 sp_feed_result sp_parser_feed(sp_parser *p, const unsigned char *data, size_t len) {

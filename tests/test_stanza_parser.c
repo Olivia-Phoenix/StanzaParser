@@ -309,6 +309,27 @@ static void test_comment_restart_marker_byte_by_byte(void) {
     sp_parser_destroy(p);
 }
 
+/* The PI restart-marker case split into single-byte feeds behaves the same. */
+static void test_pi_restart_marker_byte_by_byte(void) {
+    err_rec r = { 0 };
+    sp_parser *p = sp_parser_create(record_error, &r);
+    char input[512];
+    int n;
+    sp_feed_result res = SP_FEED_OK;
+    assert(p);
+    n = snprintf(input, sizeof input, "%s%s", HDR, "<?pi " H_NO_DECL "?>");
+    assert(n > 0 && (size_t)n < sizeof input);
+    for (int i = 0; i < n && res != SP_FEED_FATAL; i++)
+        res = sp_parser_feed(p, (const unsigned char *)input + i, 1);
+    assert(res == SP_FEED_FATAL);
+    assert(r.errors == 1);
+    assert(r.kind[r.n - 1] == SP_EV_ERROR);
+    assert(r.error[r.n - 1] == SP_ERR_RESTRICTED_XML);
+    for (size_t i = 0; i < r.n; i++)
+        assert(r.kind[i] != SP_EV_STREAM_REPLACED);
+    sp_parser_destroy(p);
+}
+
 /* Feeds input and asserts FATAL, exactly one ERROR of the wanted kind, and
  * the expected total event count; later feeds must stay FATAL. */
 static void expect_error(const char *input, sp_error want, size_t total_events) {
@@ -735,13 +756,74 @@ static void test_complete_event_without_trailing_input(void) {
     }
 }
 
-/* Total arena bytes for one depth-2 element tree are capped. */
-#define TEST_STANZA_CAP (4u * (size_t)SP_MAX_TEXT_BYTES)
+typedef struct {
+    size_t stanzas, errors, replaced;
+} budget_rec;
 
+/* Counts stanza/error/replaced events; returns 0 to continue delivery. */
+static int record_budget(void *ud, const sp_event *e) {
+    budget_rec *r = ud;
+    if (e->kind == SP_EV_STANZA) r->stanzas++;
+    else if (e->kind == SP_EV_ERROR) r->errors++;
+    else if (e->kind == SP_EV_STREAM_REPLACED) r->replaced++;
+    return 0;
+}
+
+/* The per-stanza budget resets after each completed top-level element and
+ * across a stream restart. Each stanza allocates close to SP_MAX_TEXT_BYTES
+ * and stays well under SP_MAX_STANZA_BYTES individually, so the loop's
+ * cumulative arena allocations exceed the budget unless arena_reset() clears
+ * stanza_bytes. */
+static void test_stanza_budget_resets(void) {
+    budget_rec r = { 0 };
+    sp_parser *p = sp_parser_create(record_budget, &r);
+    assert(p);
+
+    size_t val_len = SP_MAX_TEXT_BYTES - 64;
+    size_t half = SP_MAX_STANZA_BYTES / 2;
+    if (half > 512 && val_len > half - 512) val_len = half - 512;
+    assert(val_len > 0);
+    size_t count = SP_MAX_STANZA_BYTES / val_len + 2;
+
+    static const char prefix[] = "<message a='";
+    static const char suffix[] = "'/>";
+    size_t prefix_len = sizeof prefix - 1;
+    size_t suffix_len = sizeof suffix - 1;
+    size_t stanza_len = prefix_len + val_len + suffix_len;
+    char *stanza = malloc(stanza_len + 1);
+    assert(stanza);
+    memcpy(stanza, prefix, prefix_len);
+    memset(stanza + prefix_len, 'x', val_len);
+    memcpy(stanza + prefix_len + val_len, suffix, suffix_len + 1);
+
+    feed_str(p, HDR);
+    assert(r.errors == 0 && r.stanzas == 0 && r.replaced == 0);
+    for (size_t i = 0; i < count; i++) {
+        assert(sp_parser_feed(p, (const unsigned char *)stanza, stanza_len)
+               == SP_FEED_OK);
+        assert(r.errors == 0);
+        assert(r.stanzas == i + 1);
+    }
+
+    /* Close and reopen the stream, then parse one more large stanza. */
+    assert(sp_parser_feed(p, (const unsigned char *)"</stream:stream>", 16)
+           == SP_FEED_OK);
+    feed_str(p, HDR);
+    assert(r.errors == 0);
+    assert(sp_parser_feed(p, (const unsigned char *)stanza, stanza_len)
+           == SP_FEED_OK);
+    assert(r.errors == 0);
+    assert(r.stanzas == count + 1);
+    assert(r.replaced == 0);
+    free(stanza);
+    sp_parser_destroy(p);
+}
+
+/* Total arena bytes for one depth-2 element tree are capped. */
 static void test_total_stanza_budget(void) {
     err_rec r = { 0 };
     sp_parser *p = sp_parser_create(record_error, &r);
-    size_t i, max = TEST_STANZA_CAP / 16 + 64;
+    size_t i, max = SP_MAX_STANZA_BYTES / 16 + 64;
     assert(p);
     feed_str(p, HDR);                 /* STREAM_OPEN */
     feed_str(p, STANZA_XML);          /* normal stanza must pass */
@@ -753,6 +835,7 @@ static void test_total_stanza_budget(void) {
             break;
     }
     assert(i < max);
+    assert(i > SP_MAX_STANZA_BYTES / 512); /* trip point is not grossly early */
     assert(r.errors == 1);
     assert(r.kind[r.n - 1] == SP_EV_ERROR);
     assert(r.error[r.n - 1] == SP_ERR_RESOURCE_LIMIT);
@@ -782,6 +865,7 @@ int main(void) {
     test_pi_restart_marker_rejected();
     test_attr_restart_marker_not_restart();
     test_comment_restart_marker_byte_by_byte();
+    test_pi_restart_marker_byte_by_byte();
     test_non_utf8_decl();
     test_malformed_xml();
     test_invalid_stream_root();
@@ -801,6 +885,7 @@ int main(void) {
     test_callback_abort();
     test_callback_abort_on_restart();
     test_full_fsm_flow();
+    test_stanza_budget_resets();
     test_total_stanza_budget();
     printf("all tests passed\n");
     return 0;

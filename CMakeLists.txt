@@ -27,6 +27,11 @@ add_test(NAME unit COMMAND test_stanza_parser)
 
 option(SP_BUILD_FUZZERS "Build Clang libFuzzer targets" OFF)
 if(SP_BUILD_FUZZERS)
+    if(NOT CMAKE_C_COMPILER_ID MATCHES "Clang|AppleClang")
+        message(FATAL_ERROR
+            "SP_BUILD_FUZZERS=ON requires Clang (libFuzzer); "
+            "C compiler is ${CMAKE_C_COMPILER_ID}")
+    endif()
     add_executable(test_fuzz_parser tests/fuzz_parser.c)
     target_link_libraries(test_fuzz_parser PRIVATE stanzaparser)
     target_compile_options(test_fuzz_parser PRIVATE
