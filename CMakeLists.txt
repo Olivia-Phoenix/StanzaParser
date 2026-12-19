@@ -25,5 +25,15 @@ add_executable(test_stanza_parser tests/test_stanza_parser.c)
 target_link_libraries(test_stanza_parser PRIVATE stanzaparser EXPAT::EXPAT)
 add_test(NAME unit COMMAND test_stanza_parser)
 
+option(SP_BUILD_FUZZERS "Build Clang libFuzzer targets" OFF)
+if(SP_BUILD_FUZZERS)
+    add_executable(test_fuzz_parser tests/fuzz_parser.c)
+    target_link_libraries(test_fuzz_parser PRIVATE stanzaparser)
+    target_compile_options(test_fuzz_parser PRIVATE
+        -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer -g)
+    target_link_options(test_fuzz_parser PRIVATE
+        -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer -g)
+endif()
+
 install(TARGETS stanzaparser ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
 install(FILES include/stanza_parser.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
