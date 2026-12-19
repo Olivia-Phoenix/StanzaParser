@@ -261,6 +261,54 @@ static void test_buried_doctype_rejected(void) { expect_restricted_xml("abc<!DOC
 /* An entity declaration marker after text is still classified as restricted XML. */
 static void test_buried_entity_decl_rejected(void) { expect_restricted_xml("abc<!ENTITY x \"y\">"); }
 
+/* A restart marker inside a comment must not restart the stream. */
+static void test_comment_restart_marker_rejected(void) {
+    expect_restricted_xml("<!--" H_NO_DECL "-->");
+}
+
+/* A restart marker inside a PI must not restart the stream. */
+static void test_pi_restart_marker_rejected(void) {
+    expect_restricted_xml("<?pi " H_NO_DECL "?>");
+}
+
+/* A raw marker inside an attribute value is not a stream restart. */
+static void test_attr_restart_marker_not_restart(void) {
+    err_rec r = { 0 };
+    sp_parser *p = sp_parser_create(record_error, &r);
+    char input[512];
+    int n;
+    assert(p);
+    n = snprintf(input, sizeof input, "%s%s", HDR, "<message body='<stream:stream'>");
+    assert(n > 0 && (size_t)n < sizeof input);
+    assert(sp_parser_feed(p, (const unsigned char *)input, (size_t)n) == SP_FEED_FATAL);
+    assert(r.n == 2);
+    assert(r.errors == 1);
+    assert(r.kind[1] == SP_EV_ERROR);
+    assert(r.error[1] == SP_ERR_NOT_WELL_FORMED);
+    sp_parser_destroy(p);
+}
+
+/* The comment restart-marker case split into single-byte feeds behaves the same. */
+static void test_comment_restart_marker_byte_by_byte(void) {
+    err_rec r = { 0 };
+    sp_parser *p = sp_parser_create(record_error, &r);
+    char input[512];
+    int n;
+    sp_feed_result res = SP_FEED_OK;
+    assert(p);
+    n = snprintf(input, sizeof input, "%s%s", HDR, "<!--" H_NO_DECL "-->");
+    assert(n > 0 && (size_t)n < sizeof input);
+    for (int i = 0; i < n && res != SP_FEED_FATAL; i++)
+        res = sp_parser_feed(p, (const unsigned char *)input + i, 1);
+    assert(res == SP_FEED_FATAL);
+    assert(r.errors == 1);
+    assert(r.kind[r.n - 1] == SP_EV_ERROR);
+    assert(r.error[r.n - 1] == SP_ERR_RESTRICTED_XML);
+    for (size_t i = 0; i < r.n; i++)
+        assert(r.kind[i] != SP_EV_STREAM_REPLACED);
+    sp_parser_destroy(p);
+}
+
 /* Feeds input and asserts FATAL, exactly one ERROR of the wanted kind, and
  * the expected total event count; later feeds must stay FATAL. */
 static void expect_error(const char *input, sp_error want, size_t total_events) {
@@ -730,6 +778,10 @@ int main(void) {
     test_entity_ref_rejected();
     test_buried_doctype_rejected();
     test_buried_entity_decl_rejected();
+    test_comment_restart_marker_rejected();
+    test_pi_restart_marker_rejected();
+    test_attr_restart_marker_not_restart();
+    test_comment_restart_marker_byte_by_byte();
     test_non_utf8_decl();
     test_malformed_xml();
     test_invalid_stream_root();

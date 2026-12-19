@@ -803,7 +803,7 @@ sp_feed_result sp_parser_feed(sp_parser *p, const unsigned char *data, size_t le
             if (xml_space(c)) continue;
             if (!init_xp(p)) break;
         }
-        int scan = !p->in_cdata && !p->awaiting_header && p->depth <= 1;
+        int scan = p->tag_bytes == 0 && !p->in_cdata && !p->awaiting_header && p->depth <= 1;
         if (p->hold_len) {
             if (!scan) {
                 feed_raw(p, (const unsigned char *)p->hold, p->hold_len);
