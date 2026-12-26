@@ -16,11 +16,19 @@
 static const char sp_decl_mark[] = "<?xml";
 static const char sp_stream_mark[] = "<stream:stream";
 
+#if defined(_MSC_VER)
+/* C11 flexible array member; MSVC supports it but warns C4200 under /W4. */
+#pragma warning(push)
+#pragma warning(disable: 4200)
+#endif
 typedef struct sp_arena_block {
     struct sp_arena_block *next;
     size_t used, cap;
     unsigned char data[];
 } sp_arena_block;
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
 
 typedef struct sp_build {
     sp_node node;
